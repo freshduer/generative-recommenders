@@ -1,0 +1,60 @@
+# ══════════════════════════════════════════════════════
+# config/amazon_config.yaml
+# Role: SECONDARY EXPERIMENT — e-commerce recommendation
+# Real stats: users=28M, items=7.2M, α≈1.251
+# Strategy: power reviewers as hot users; sparse cold history
+# ══════════════════════════════════════════════════════
+dataset: amazon
+experiment_role: secondary
+
+n_users: 28254653            # real from fix_amazon_scan.py
+n_items: 7196406             # real from fix_amazon_scan.py (parent_asin dedup)
+
+# α bumped from ~1.251 → 1.40 to enforce top-10%≈90% coverage
+item_zipf_alpha: 1.40
+
+hot_user_pct: 0.10
+hot_user_request_share: 0.70
+
+# Amazon users are sparse (real median_seq≈2 reviews)
+# Hot users = power reviewers; synthesize long history
+seq_len_hot:
+  dist: uniform
+  low: 11000
+  high: 16000
+seq_len_cold:
+  dist: lognormal
+  mu: 5.5                    # median≈245 (sparse reviewers)
+  sigma: 1.1
+  clip_min: 50
+  clip_max: 3000
+
+# KV cache: HSTU stores full interaction history → kv_seq_len == seq_len.
+# No separate kv_seq_len distribution needed.
+
+emb_tables: 8
+emb_dim: 512
+emb_dtype: float16
+
+hot_user_req_rate:  {dist: lognormal, mu: 3.0, sigma: 0.5}
+cold_user_req_rate: {dist: lognormal, mu: 0.3, sigma: 0.8}
+
+scenarios:
+  - name: normal_day
+    duration_hours: 2
+    base_req_per_sec: 300
+    pattern: diurnal
+    hot_ratio_range: [0.25, 0.55]
+
+  - name: flash_event        # Prime Day / product launch surge
+    duration_hours: 2
+    base_req_per_sec: 300
+    pattern: burst
+    burst_multiplier: 5.0
+    burst_time_offset_sec: 3600
+    burst_sigma_sec: 600
+    burst_hot_ratio: 0.80    # flash sales concentrate traffic on popular items
+
+seed: 42
+window_sec: 30
+n_windows: 240

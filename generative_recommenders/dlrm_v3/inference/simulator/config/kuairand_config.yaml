@@ -1,0 +1,60 @@
+# ══════════════════════════════════════════════════════
+# config/kuairand_config.yaml
+# Role: MAIN EXPERIMENT — closest to real GR workload
+# Real stats: users=27K, items=32M, median_seq=8646, α=1.185
+# Strategy: minimal augmentation, push hot users to 10k+
+# ══════════════════════════════════════════════════════
+dataset: kuairand
+experiment_role: main
+
+n_users: 27285
+n_items: 32038725            # 32M items → EMB table ~5TB at 512-dim float16
+
+# α bumped from real 1.185 → enforce top-10%≈90% coverage
+item_zipf_alpha: 1.30
+
+hot_user_pct: 0.10
+hot_user_request_share: 0.70
+
+# seq_len: hot users are power streamers, cold users follow lognormal
+seq_len_hot:
+  dist: uniform
+  low: 10000
+  high: 15000
+seq_len_cold:
+  dist: lognormal
+  mu: 8.76                   # ln(6400)≈8.76 → median≈6400 (anchored to real)
+  sigma: 0.6
+  clip_min: 500
+  clip_max: 30000
+
+# KV cache: HSTU stores full interaction history → kv_seq_len == seq_len.
+# No separate kv_seq_len distribution needed.
+
+emb_tables: 8
+emb_dim: 512
+emb_dtype: float16           # 2 bytes per dim
+
+# Request rates (req/hour per user — used for window-level Poisson sampling)
+hot_user_req_rate:  {dist: lognormal, mu: 3.0, sigma: 0.5}
+cold_user_req_rate: {dist: lognormal, mu: 0.5, sigma: 0.8}
+
+scenarios:
+  - name: normal_day
+    duration_hours: 2
+    base_req_per_sec: 400    # across 32 nodes
+    pattern: diurnal
+    hot_ratio_range: [0.25, 0.55]
+
+  - name: flash_event
+    duration_hours: 2
+    base_req_per_sec: 400
+    pattern: burst
+    burst_multiplier: 4.0
+    burst_time_offset_sec: 3600
+    burst_sigma_sec: 300
+    burst_hot_ratio: 0.80    # viral event concentrates on popular content
+
+seed: 42
+window_sec: 30
+n_windows: 240

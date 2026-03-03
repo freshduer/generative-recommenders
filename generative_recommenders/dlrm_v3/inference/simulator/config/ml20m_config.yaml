@@ -1,0 +1,56 @@
+# ══════════════════════════════════════════════════════
+# config/ml20m_config.yaml
+# Role: COLD-USER DOMINATED scenario / ablation study
+# Real stats: users=138K, items=26K, median_seq=68, α=2.481
+# Limitation: only 26K items → EMB table too small; expand synthetically
+# ══════════════════════════════════════════════════════
+dataset: ml20m
+experiment_role: ablation_cold_user
+
+n_users: 138493
+n_items_real: 26744
+n_items: 2000000             # synthetically expanded via item attribute combos
+
+# Keep real α=2.481 — steep tail is a good ablation point for EMB cache
+item_zipf_alpha: 2.481
+
+hot_user_pct: 0.05           # only 5% hot users → cold-dominated traffic
+hot_user_request_share: 0.50
+
+seq_len_hot:
+  dist: uniform
+  low: 10000
+  high: 15000
+seq_len_cold:
+  dist: lognormal
+  mu: 6.5                    # median≈665 (between real p50=68 and p99=1113)
+  sigma: 1.0
+  clip_min: 50
+  clip_max: 5000
+
+# KV cache: HSTU stores full interaction history → kv_seq_len == seq_len.
+# No separate kv_seq_len distribution needed.
+
+emb_tables: 8
+emb_dim: 512
+emb_dtype: float16
+
+hot_user_req_rate:  {dist: lognormal, mu: 2.5, sigma: 0.6}
+cold_user_req_rate: {dist: lognormal, mu: 0.8, sigma: 0.9}
+
+scenarios:
+  - name: normal_day
+    duration_hours: 2
+    base_req_per_sec: 200
+    pattern: diurnal
+    hot_ratio_range: [0.10, 0.30]  # cold-dominated throughout
+
+  - name: weekend_binge      # movie marathon on weekend evening
+    duration_hours: 2
+    base_req_per_sec: 200
+    pattern: weekend_binge
+    hot_ratio_range: [0.10, 0.30]  # still cold-dominated during binge
+
+seed: 42
+window_sec: 30
+n_windows: 240
