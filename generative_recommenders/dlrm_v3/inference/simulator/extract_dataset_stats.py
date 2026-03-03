@@ -392,12 +392,9 @@ def plot_dataset_stats(ds: str, stats: dict, out_dir: pathlib.Path) -> None:
     fig.tight_layout()
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    png_path = out_dir / f"dataset_stats_{ds}.png"
     pdf_path = out_dir / f"dataset_stats_{ds}.pdf"
-    fig.savefig(png_path, dpi=150, bbox_inches="tight")
     fig.savefig(pdf_path, bbox_inches="tight")
     plt.close(fig)
-    print(f"  Plot saved: {png_path}")
     print(f"  Plot saved: {pdf_path}")
 
 

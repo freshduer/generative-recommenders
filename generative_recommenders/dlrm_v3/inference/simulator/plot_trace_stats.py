@@ -377,14 +377,12 @@ def plot_trace(
     # ── Save ─────────────────────────────────────────────────────────────────
     out_dir.mkdir(parents=True, exist_ok=True)
     stem     = f"trace_stats_{dataset}_{scenario}"
-    png_path = out_dir / f"{stem}.png"
     pdf_path = out_dir / f"{stem}.pdf"
-    fig.savefig(png_path, dpi=150, bbox_inches="tight")
     fig.savefig(pdf_path, bbox_inches="tight")
     plt.close(fig)
 
-    print(f"    Plot saved: {png_path}")
-    return png_path
+    print(f"    Plot saved: {pdf_path}")
+    return pdf_path
 
 
 # ---------------------------------------------------------------------------
