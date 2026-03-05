@@ -26,11 +26,17 @@ New trace schema (per request row):
   timestamp_offset_ms   float32 intra-window timestamp offset
 
 Usage:
-    # YAML-driven (recommended, after running extract_dataset_stats.py):
+    # YAML-driven: one config per dataset → all scenarios (daytime, nighttime, flash_event)
     python synthesize_trace.py --config config/kuairand_dataset_stats.yaml
+    python synthesize_trace.py --config config/amazon_dataset_stats.yaml
+    python synthesize_trace.py --config config/ml20m_dataset_stats.yaml
+
+    # Optional overrides (n-tables, seq-len, hot-request-share):
     python synthesize_trace.py --config config/ml20m_dataset_stats.yaml --n-tables 4
     python synthesize_trace.py --config config/kuairand_dataset_stats.yaml \\
                                 --hot-pct 0.10 --seq-len-hot-min 8000 --seq-len-hot-max 20000
+    # Lower hot user ratio (rho_req = fraction of requests from hot users):
+    python synthesize_trace.py --config config/kuairand_dataset_stats.yaml --hot-request-share 0.5
 
     # Legacy mode (backward compatible, kuairand only):
     python synthesize_trace.py --hot-pct all
@@ -133,6 +139,10 @@ SCENARIOS = ["daytime", "nighttime", "flash_event"]
 
 # hot_user_pct sweep
 HOT_PCTS = [0.05, 0.10, 0.20, 0.30]
+
+# Reference value: built-in rho_req curves are tuned so that request share ≈ this.
+# Lower hot_user_request_share in YAML or --hot-request-share scales rho_req down.
+REF_HOT_REQUEST_SHARE = 0.70
 
 RHO_REQ_PARAMS: dict[float, dict] = {
     0.05: {"peak": 0.65, "base": 0.20},
@@ -343,6 +353,7 @@ def generate_window(
     config:       dict,
     rng:          np.random.Generator,
     hot_user_pct: float = HOT_USER_PCT,
+    hot_user_request_share: float | None = None,
     n_tables:     int   = EMB_TABLES,
     seq_hot_low:  int   = SEQ_LEN_HOT_LOW,
     seq_hot_high: int   = SEQ_LEN_HOT_HIGH,
@@ -354,12 +365,19 @@ def generate_window(
     """
     Generate one time-window of requests.
 
+    hot_user_request_share: target fraction of *requests* from hot users (rho_req).
+        If set, scales the scenario curve so that rho_req is proportionally lower
+        (e.g. 0.5 → about 0.5/0.7 of the default curve). Default from config or 0.70.
+
     Returns (DataFrame, rho_req_target).
     DataFrame columns: window_id, user_id, is_hot, seq_len, kv_seq_len,
                        n_emb_tables, emb_unique_items_est, emb_hot_ratio_est,
                        emb_bytes_total, timestamp_offset_ms
     """
     rho_req_target = get_rho_req(scenario, window_id, rng, hot_user_pct=hot_user_pct)
+    share = hot_user_request_share if hot_user_request_share is not None else config.get("hot_user_request_share", REF_HOT_REQUEST_SHARE)
+    if share != REF_HOT_REQUEST_SHARE:
+        rho_req_target = float(np.clip(rho_req_target * (share / REF_HOT_REQUEST_SHARE), 0.0, 1.0))
     lam            = get_lambda(scenario, window_id)
     n_req          = int(rng.poisson(lam * WINDOW_SEC))
 
@@ -451,6 +469,7 @@ def synthesize_scenario(
     all_lambda:    list[float]       = []
     CHUNK = 10
 
+    hot_user_request_share = config.get("hot_user_request_share", REF_HOT_REQUEST_SHARE)
     for w in tqdm(range(N_WINDOWS), desc=f"  {scenario}", leave=False):
         df, rho_req_target = generate_window(
             window_id    = w,
@@ -458,6 +477,7 @@ def synthesize_scenario(
             config       = config,
             rng          = rng,
             hot_user_pct = hot_user_pct,
+            hot_user_request_share = hot_user_request_share,
             n_tables     = n_tables,
             seq_hot_low  = seq_hot_low,
             seq_hot_high = seq_hot_high,
@@ -691,6 +711,11 @@ def main() -> None:
         "--seq-len-hot-max", type=int, default=None, metavar="N",
         help=f"Hot-user seq_len maximum (default: from YAML or {SEQ_LEN_HOT_HIGH}).",
     )
+    parser.add_argument(
+        "--hot-request-share", type=float, default=None, metavar="F",
+        help="Target fraction of requests from hot users (rho_req). Lower = less hot traffic. "
+             "E.g. 0.5 → ~50%% hot requests; default from YAML or 0.70.",
+    )
 
     args = parser.parse_args()
     TRACES_DIR.mkdir(parents=True, exist_ok=True)
@@ -717,6 +742,12 @@ def main() -> None:
         if yaml_config else SEQ_LEN_COLD_CLIP
     )
     emb_dim = yaml_config.get("emb_dim", EMB_DIM) if yaml_config else EMB_DIM
+
+    if args.hot_request_share is not None:
+        if yaml_config is None:
+            yaml_config = {}
+        yaml_config["hot_user_request_share"] = args.hot_request_share
+        print(f"  hot_user_request_share overridden to {args.hot_request_share} (rho_req scale)")
 
     # ── Dispatch ─────────────────────────────────────────────────────────────
     if args.hot_pct is not None:
@@ -766,6 +797,8 @@ def main() -> None:
         for ds in datasets:
             cfg = {**DATASET_ANCHORS[ds]}
             cfg.setdefault("name", ds)
+            if args.hot_request_share is not None:
+                cfg["hot_user_request_share"] = args.hot_request_share
             synthesize_dataset(
                 name         = ds,
                 config       = cfg,

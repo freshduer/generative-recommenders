@@ -21,7 +21,7 @@ top10pct_coverage: 86.05  # top-10% items → 86.05% of accesses
 # (hot user seq_len targets 8k–20k as specified)
 trace_params:
   hot_user_pct:            0.05
-  hot_user_request_share:  0.5
+  hot_user_request_share:  0.2
   emb_tables:              8
   emb_dim:                 512
   emb_dtype:               float16
