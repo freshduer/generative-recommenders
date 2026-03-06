@@ -1,0 +1,821 @@
+"""
+Experiment Runner: KV–EMB GPU Memory Partition Analysis
+========================================================
+Single-node & multi-node analysis for ML20M production scale.
+
+This module is the experiment runner only. It does NOT contain latency formulas;
+those live in LatencyModel, KVCacheModel, and EmbeddingModel. Responsibilities:
+  - Memory partition sweep (alpha)
+  - Hit-rate estimation (emb_hit_rate, kv_hit_rate)
+  - Latency calculation via LatencyModel
+  - Dataset generation and plotting
+
+Usage:
+    python partition_analysis.py
+
+Output:
+    figures/fig1_regime_map.png
+    figures/fig2_alpha_vs_nodes.png
+    figures/fig3_alpha_vs_hrs.png
+    figures/fig4_seqlen_effect.png
+    figures/fig5_latency_curves.png
+    results/grid_regime.csv, results/alpha_vs_nodes.csv, results/alpha_vs_hrs.csv, results/seq_effect.csv
+
+Dependencies:
+    pip install numpy matplotlib pandas
+"""
+
+import logging
+import os
+from dataclasses import dataclass, field
+
+import matplotlib.colors as mcolors
+import matplotlib.patches as mpatches
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+from embedding_model import EmbeddingModel
+from kv_cache_model import KVCacheModel
+from latency_model import LatencyModel
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(levelname)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# SystemConfig — all system parameters
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class SystemConfig:
+    """All system and workload parameters. Immutable for reproducibility."""
+
+    # Hardware
+    num_gpus_per_node: int = 8
+    gpu_total_gb: float = 80.0
+    model_overhead_gb: float = 20.0
+    avail_gb: float = 60.0
+
+    # Embedding table (production scale)
+    total_embedding_gb: float = 5000.0
+    hotspot_fraction: float = 0.10  # top-10% items
+    top10_coverage: float = 0.8605  # → 86.05% of accesses (ML20M Zipf α=2.48)
+    zipf_exp: float = 0.6  # power-law exponent for coverage curve
+
+    # EMB: one request = 14_000*8 indices, dim 512, fp16
+    emb_num_indices_per_req: int = 14_000 * 8
+    emb_dim: int = 512
+    emb_dtype_bytes: int = 2
+    lat_emb_hit_ms: float = 0.9  # target hit latency for bandwidth tuning
+    pcie_bw_gibps: float = 32.0  # GiB/s (1024³ bytes/s)
+
+    # ML20M user stats
+    n_users_total: int = 138_493
+    hot_user_pct: float = 0.05  # 5% of users are hot
+    seq_hot_low: int = 8_000
+    seq_hot_high: int = 20_000
+
+    # KV cache — HSTU config (num_layers, num_heads, head_dim, dtype)
+    kv_num_layers: int = 6
+    kv_num_heads: int = 4
+    kv_head_dim: int = 64
+    kv_dtype_bytes: int = 2
+
+    @property
+    def hotspot_emb_per_gpu(self) -> float:
+        return self.total_embedding_gb * self.hotspot_fraction / self.num_gpus_per_node
+
+    @property
+    def n_hot_total(self) -> int:
+        return int(self.n_users_total * self.hot_user_pct)
+
+    @property
+    def seq_hot_mean(self) -> float:
+        return (self.seq_hot_low + self.seq_hot_high) / 2.0
+
+
+# ---------------------------------------------------------------------------
+# ExperimentConfig — sweep ranges and experiment axes
+# ---------------------------------------------------------------------------
+@dataclass
+class ExperimentConfig:
+    """Sweep ranges and experiment axes. Change here to alter experiments."""
+
+    node_list: list = field(
+        default_factory=lambda: [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64]
+    )
+    hrs_list: list = field(
+        default_factory=lambda: np.round(np.arange(0.05, 0.85, 0.05), 3).tolist()
+    )
+    seq_range: list = field(
+        default_factory=lambda: np.arange(8_000, 20_001, 500).tolist()
+    )
+    alpha_steps: int = 200
+
+    # For alpha vs n_nodes plot (selected hot_req_share lines)
+    hrs_lines: list = field(default_factory=lambda: [0.10, 0.20, 0.30, 0.40, 0.50, 0.70])
+    # For alpha vs hot_req_share plot (selected n_nodes)
+    node_lines: list = field(default_factory=lambda: [1, 2, 4, 8, 16])
+    hrs_fine: list = field(
+        default_factory=lambda: np.round(np.arange(0.01, 0.86, 0.01), 3).tolist()
+    )
+    # For seq_len effect (n_nodes, hot_req_share) pairs
+    seq_node_hrs: list = field(
+        default_factory=lambda: [(1, 0.20), (1, 0.40), (2, 0.20), (2, 0.40)]
+    )
+    # For latency curves figure (n_nodes, hrs) pairs
+    latency_curves_cases: list = field(
+        default_factory=lambda: [(1, 0.20), (1, 0.40), (2, 0.20), (8, 0.20)]
+    )
+
+
+# ---------------------------------------------------------------------------
+# PartitionModel — hit rates and KV size (no latency formulas)
+# ---------------------------------------------------------------------------
+class PartitionModel:
+    """Hit-rate estimation and KV size. Uses KVCacheModel for size/latency only."""
+
+    def __init__(self, config: SystemConfig, kv_model: KVCacheModel):
+        self._config = config
+        self._kv_model = kv_model
+
+    def kv_size_gb(self, seq_len: float) -> float:
+        """KV cache size in GB for a single user with given seq_len."""
+        return self._kv_model.size(seq_len) / (1024**3)
+
+    def emb_hit_rate(self, emb_alloc_gb: float) -> float:
+        """EMB cache hit rate given GPU allocation (GB).
+        Zipf power-law: covers fraction of hotspot, hotspot = 86% of traffic.
+        """
+        cfg = self._config
+        if cfg.hotspot_emb_per_gpu <= 0:
+            return 0.0
+        frac = min(1.0, emb_alloc_gb / cfg.hotspot_emb_per_gpu)
+        hr = cfg.top10_coverage * min(1.0, frac**cfg.zipf_exp)
+        return float(np.clip(hr, 0.0, 1.0))
+
+    def kv_hit_rate(
+        self, kv_alloc_gb: float, n_hot_per_gpu: float, seq_len: float
+    ) -> float:
+        """KV cache hit rate given GPU allocation, hot-user count, seq_len."""
+        if n_hot_per_gpu <= 0:
+            return 1.0
+        kv_sz = self.kv_size_gb(seq_len)
+        if kv_sz <= 0:
+            return 1.0
+        # (kv_alloc_gb / kv_sz) = slots; slots / n_hot_per_gpu = hit rate
+        hr = (kv_alloc_gb / kv_sz) / n_hot_per_gpu
+        return float(np.clip(hr, 0.0, 1.0))
+
+
+# ---------------------------------------------------------------------------
+# ExperimentRunner — total_latency, optimal_alpha, dataset generation
+# ---------------------------------------------------------------------------
+class ExperimentRunner:
+    """Runs partition sweep, hit-rate estimation, and dataset generation."""
+
+    REGIME_TOL = 0.05
+
+    def __init__(
+        self,
+        config: SystemConfig,
+        partition_model: PartitionModel,
+        latency_model: LatencyModel,
+        kv_model: KVCacheModel,
+    ):
+        self._config = config
+        self._partition = partition_model
+        self._latency_model = latency_model
+        self._kv_model = kv_model
+
+    def total_latency(
+        self,
+        alpha: float,
+        n_hot_per_gpu: float,
+        seq_len: float,
+        hot_req_share: float,
+    ) -> dict:
+        """Compute total inference latency and components for a given alpha.
+
+        Performs memory partition sweep (alpha -> emb/kv allocation), hit-rate
+        estimation, then latency via LatencyModel.
+        """
+        alpha_clamped = float(np.clip(alpha, 0.0, 1.0))
+        avail = self._config.avail_gb
+        emb_alloc = avail * alpha_clamped
+        kv_alloc = avail * (1.0 - alpha_clamped)
+
+        eh = self._partition.emb_hit_rate(emb_alloc)
+        kh = self._partition.kv_hit_rate(kv_alloc, n_hot_per_gpu, seq_len)
+
+        return self._latency_model.request_latency_components(
+            seq_len, kh, eh, hot_req_share
+        )
+
+    def optimal_alpha(
+        self,
+        n_hot_per_gpu: float,
+        seq_len: float,
+        hot_req_share: float,
+        n_steps: int | None = None,
+    ) -> dict:
+        """Find alpha* that minimises total latency by grid search."""
+        n_steps = n_steps if n_steps is not None else 200
+        n_steps = max(1, n_steps)
+        best = {"alpha": 0.0, "lat": 1e9}
+        for i in range(n_steps + 1):
+            a = i / n_steps
+            r = self.total_latency(a, n_hot_per_gpu, seq_len, hot_req_share)
+            if r["lat"] < best["lat"]:
+                best = {"alpha": a, **r}
+        return best
+
+    def regime(self, alpha: float, tol: float | None = None) -> str:
+        """Classify alpha into trivial / split regime."""
+        t = tol if tol is not None else self.REGIME_TOL
+        if alpha <= t:
+            return "all-KV"
+        if alpha >= 1.0 - t:
+            return "all-EMB"
+        return "split"
+
+    def generate_grid_regime(self, exp_config: ExperimentConfig) -> pd.DataFrame:
+        """Dataset: regime grid (n_nodes × hot_req_share)."""
+        cfg = self._config
+        rows = []
+        for nn in exp_config.node_list:
+            nhpg = cfg.n_hot_total / (nn * cfg.num_gpus_per_node)
+            for hrs in exp_config.hrs_list:
+                r = self.optimal_alpha(
+                    nhpg, cfg.seq_hot_mean, hrs, n_steps=exp_config.alpha_steps
+                )
+                rows.append({
+                    "n_nodes": nn,
+                    "hot_req_share": hrs,
+                    "n_hot_per_gpu": round(nhpg, 2),
+                    "alpha_star": r["alpha"],
+                    "lat_opt_ms": round(r["lat"], 4),
+                    "emb_hit": round(r["emb_hit"], 4),
+                    "kv_hit": round(r["kv_hit"], 4),
+                    "regime": self.regime(r["alpha"]),
+                })
+        return pd.DataFrame(rows)
+
+    def generate_alpha_vs_nodes(self, exp_config: ExperimentConfig) -> pd.DataFrame:
+        """Dataset: alpha* vs n_nodes (per hot_req_share)."""
+        cfg = self._config
+        rows = []
+        for nn in exp_config.node_list:
+            nhpg = cfg.n_hot_total / (nn * cfg.num_gpus_per_node)
+            for hrs in exp_config.hrs_lines:
+                r = self.optimal_alpha(
+                    nhpg, cfg.seq_hot_mean, hrs, n_steps=exp_config.alpha_steps
+                )
+                rows.append({
+                    "n_nodes": nn,
+                    "hot_req_share": hrs,
+                    "n_hot_per_gpu": round(nhpg, 2),
+                    "alpha_star": r["alpha"],
+                    "lat_opt_ms": round(r["lat"], 4),
+                })
+        return pd.DataFrame(rows)
+
+    def generate_alpha_vs_hrs(self, exp_config: ExperimentConfig) -> pd.DataFrame:
+        """Dataset: alpha* vs hot_req_share (per n_nodes)."""
+        cfg = self._config
+        rows = []
+        for nn in exp_config.node_lines:
+            nhpg = cfg.n_hot_total / (nn * cfg.num_gpus_per_node)
+            for hrs in exp_config.hrs_fine:
+                r = self.optimal_alpha(
+                    nhpg, cfg.seq_hot_mean, hrs, n_steps=exp_config.alpha_steps
+                )
+                rows.append({
+                    "n_nodes": nn,
+                    "hot_req_share": hrs,
+                    "n_hot_per_gpu": round(nhpg, 2),
+                    "alpha_star": r["alpha"],
+                    "lat_opt_ms": round(r["lat"], 4),
+                })
+        return pd.DataFrame(rows)
+
+    def generate_seq_effect(self, exp_config: ExperimentConfig) -> pd.DataFrame:
+        """Dataset: seq_len effect for selected (n_nodes, hrs) pairs."""
+        cfg = self._config
+        rows = []
+        for nn, hrs in exp_config.seq_node_hrs:
+            nhpg = cfg.n_hot_total / (nn * cfg.num_gpus_per_node)
+            for seq in exp_config.seq_range:
+                r = self.optimal_alpha(
+                    nhpg, seq, hrs, n_steps=exp_config.alpha_steps
+                )
+                rows.append({
+                    "n_nodes": nn,
+                    "hot_req_share": hrs,
+                    "seq_len": seq,
+                    "kv_mb": round(self._partition.kv_size_gb(seq) * 1024, 1),
+                    "recomp_ms": round(self._kv_model.recompute_latency(seq), 2),
+                    "alpha_star": r["alpha"],
+                    "lat_opt_ms": round(r["lat"], 4),
+                })
+        return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# Plotter — shared style and all figure generation
+# ---------------------------------------------------------------------------
+def setup_matplotlib_style() -> None:
+    """Apply consistent style across all figures."""
+    plt.rcParams.update({
+        "font.family": "DejaVu Serif",
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.linewidth": 0.8,
+        "axes.grid": True,
+        "grid.color": "#e0e0dc",
+        "grid.linewidth": 0.5,
+        "xtick.direction": "in",
+        "ytick.direction": "in",
+        "xtick.major.size": 3,
+        "ytick.major.size": 3,
+        "legend.framealpha": 0.92,
+        "legend.edgecolor": "#cccccc",
+        "legend.fontsize": 8.5,
+        "figure.dpi": 150,
+    })
+
+
+PALETTE_HRS = ["#1f4e79", "#2d6a4f", "#7b2d2d", "#5a3d7b", "#7a5c00", "#444444"]
+PALETTE_NODE = ["#1f4e79", "#2d6a4f", "#7b2d2d", "#5a3d7b", "#7a5c00"]
+PALETTE_SEQ = ["#1f4e79", "#7b2d2d", "#2d6a4f", "#5a3d7b"]
+
+
+class Plotter:
+    """All plotting functions. Uses shared style and preserves figure/CSV outputs."""
+
+    def __init__(
+        self,
+        system_config: SystemConfig,
+        experiment_config: ExperimentConfig,
+        kv_model: KVCacheModel,
+    ):
+        self._sys = system_config
+        self._exp = experiment_config
+        self._kv_model = kv_model
+
+    def plot_regime_map(self, df: pd.DataFrame, save_path: str) -> None:
+        """Heatmap of alpha* regime over (n_nodes × hot_req_share)."""
+        nn_vals = sorted(df["n_nodes"].unique())
+        hrs_vals = sorted(df["hot_req_share"].unique())
+
+        alpha_matrix = np.full((len(nn_vals), len(hrs_vals)), np.nan)
+        for row in df.itertuples():
+            i = nn_vals.index(row.n_nodes)
+            j = hrs_vals.index(row.hot_req_share)
+            alpha_matrix[i, j] = row.alpha_star
+
+        fig, ax = plt.subplots(figsize=(10, 4.2))
+        ax.grid(False)
+
+        cmap = mcolors.LinearSegmentedColormap.from_list(
+            "regime",
+            [
+                (0.0, "#5cad5c"),
+                (0.05, "#5cad5c"),
+                (0.08, "#5a9fd4"),
+                (0.50, "#2a6090"),
+                (0.90, "#2a6090"),
+                (0.95, "#F8CDAC"),
+                (1.0, "#F8CDAC"),
+            ],
+        )
+        im = ax.imshow(
+            alpha_matrix,
+            aspect="auto",
+            cmap=cmap,
+            vmin=0,
+            vmax=1,
+            origin="upper",
+            extent=[
+                -0.5,
+                len(hrs_vals) - 0.5,
+                len(nn_vals) - 0.5,
+                -0.5,
+            ],
+            interpolation="nearest",
+        )
+
+        for i, nn in enumerate(nn_vals):
+            for j, hrs in enumerate(hrs_vals):
+                a = alpha_matrix[i, j]
+                if np.isnan(a):
+                    continue
+                if a <= 0.05:
+                    txt, col = "KV", "white"
+                elif a >= 0.95:
+                    txt, col = "EMB", "#7a2500"
+                else:
+                    txt, col = f"{a:.2f}", "white"
+                ax.text(
+                    j,
+                    i,
+                    txt,
+                    ha="center",
+                    va="center",
+                    fontsize=7.5,
+                    color=col,
+                    fontfamily="DejaVu Sans Mono",
+                )
+
+        if 32 in nn_vals:
+            boundary_i = nn_vals.index(32) - 0.5
+            ax.axhline(boundary_i, color="#b34000", lw=1.2, ls="--", alpha=0.8)
+            ax.text(
+                len(hrs_vals) - 0.3,
+                boundary_i - 0.15,
+                "n≥32: no split",
+                color="#b34000",
+                fontsize=7.5,
+                ha="right",
+            )
+
+        ax.set_xticks(range(len(hrs_vals)))
+        ax.set_xticklabels(
+            [f"{h:.2f}" for h in hrs_vals], fontsize=7.5, rotation=30, ha="right"
+        )
+        ax.set_yticks(range(len(nn_vals)))
+        ax.set_yticklabels([str(n) for n in nn_vals], fontsize=8.5)
+        ax.tick_params(axis="both", length=0)
+        ax.set_xlabel(
+            "hot_req_share (fraction of requests from hot users)", fontsize=9
+        )
+        ax.set_ylabel("n_nodes", fontsize=9)
+        ax.set_title(
+            "Figure 1 — Partition regime map: α* over (n_nodes × hot_req_share)",
+            fontsize=10,
+            pad=6,
+        )
+
+        cbar = fig.colorbar(im, ax=ax, fraction=0.025, pad=0.02)
+        cbar.set_label("α*  (EMB fraction)", fontsize=8.5)
+        cbar.ax.tick_params(labelsize=8)
+
+        handles = [
+            mpatches.Patch(facecolor="#5cad5c", edgecolor="#888", label="all-KV (α*≤0.05)"),
+            mpatches.Patch(facecolor="#2a6090", edgecolor="#888", label="split"),
+            mpatches.Patch(facecolor="#F8CDAC", edgecolor="#888", label="all-EMB (α*≥0.95)"),
+        ]
+        ax.legend(handles=handles, loc="lower right", fontsize=8)
+
+        fig.tight_layout()
+        fig.savefig(save_path, bbox_inches="tight")
+        plt.close(fig)
+        logger.info("  Saved: %s", save_path)
+
+    def plot_alpha_vs_nodes(self, df: pd.DataFrame, save_path: str) -> None:
+        fig, ax = plt.subplots(figsize=(6.5, 4.0))
+        ax.yaxis.grid(False)
+
+        for idx, hrs in enumerate(self._exp.hrs_lines):
+            sub = df[df["hot_req_share"] == hrs].sort_values("n_nodes")
+            ax.plot(
+                sub["n_nodes"],
+                sub["alpha_star"],
+                color=PALETTE_HRS[idx],
+                lw=1.8,
+                marker="o",
+                ms=4,
+                label=f"hrs = {hrs}",
+            )
+
+        ax.axvline(32, color="#b34000", lw=1.0, ls="--", alpha=0.7, label="n=32 (split vanishes)")
+        ax.axhspan(0.05, 0.95, color="#dce8f5", alpha=0.35, zorder=0)
+
+        ax.set_xscale("log")
+        ax.set_xticks([1, 2, 4, 8, 16, 32, 64])
+        ax.get_xaxis().set_major_formatter(plt.ScalarFormatter())
+        ax.set_xlim(0.8, 80)
+        ax.set_ylim(-0.05, 1.08)
+        ax.set_xlabel("Number of nodes (log scale)", fontsize=9)
+        ax.set_ylabel("Optimal α* (EMB fraction)", fontsize=9)
+        ax.set_title("Figure 2 — α* vs n_nodes", fontsize=10, pad=6)
+        ax.legend(fontsize=8, ncol=2, loc="center right")
+        ax.text(38, 0.52, "all-EMB\n(n≥32)", color="#b34000", fontsize=7.5, va="center")
+
+        fig.tight_layout()
+        fig.savefig(save_path, bbox_inches="tight")
+        plt.close(fig)
+        logger.info("  Saved: %s", save_path)
+
+    def plot_alpha_vs_hrs(self, df: pd.DataFrame, save_path: str) -> None:
+        fig, ax = plt.subplots(figsize=(6.5, 4.0))
+        ax.yaxis.grid(False)
+
+        for idx, nn in enumerate(self._exp.node_lines):
+            sub = df[df["n_nodes"] == nn].sort_values("hot_req_share")
+            nhpg = sub["n_hot_per_gpu"].iloc[0]
+            ax.plot(
+                sub["hot_req_share"],
+                sub["alpha_star"],
+                color=PALETTE_NODE[idx],
+                lw=1.8,
+                label=f"n_nodes={nn}  ({nhpg:.0f}/GPU)",
+            )
+
+        ax.axhspan(0.05, 0.95, color="#dce8f5", alpha=0.35, zorder=0)
+        ax.axvline(0.25, color=PALETTE_NODE[0], lw=0.8, ls=":", alpha=0.6)
+        ax.text(
+            0.26,
+            0.08,
+            "hrs≈0.25\n(split onset,\nn=1)",
+            color=PALETTE_NODE[0],
+            fontsize=7.5,
+        )
+
+        ax.set_xlim(0, 0.87)
+        ax.set_ylim(-0.05, 1.08)
+        ax.set_xlabel("hot_req_share", fontsize=9)
+        ax.set_ylabel("Optimal α* (EMB fraction)", fontsize=9)
+        ax.set_title("Figure 3 — α* vs hot_req_share", fontsize=10, pad=6)
+        ax.legend(fontsize=8, loc="upper right")
+
+        fig.tight_layout()
+        fig.savefig(save_path, bbox_inches="tight")
+        plt.close(fig)
+        logger.info("  Saved: %s", save_path)
+
+    def plot_seq_effect(self, df: pd.DataFrame, save_path: str) -> None:
+        fig, axes = plt.subplots(1, 2, figsize=(11, 4.0), sharey=True)
+        for ax in axes:
+            ax.yaxis.grid(False)
+
+        cases = self._exp.seq_node_hrs
+        colors_cases = PALETTE_SEQ
+        dashes_cases = [None, None, (5, 3), (5, 3)]
+        labels_cases = [
+            f"n_nodes={nn}, hrs={hrs}" for nn, hrs in cases
+        ]
+
+        ax = axes[0]
+        for (nn, hrs), col, dash, lbl in zip(
+            cases, colors_cases, dashes_cases, labels_cases
+        ):
+            sub = df[(df["n_nodes"] == nn) & (df["hot_req_share"] == hrs)].sort_values(
+                "seq_len"
+            )
+            ls = (0, dash) if dash else "-"
+            ax.plot(
+                sub["seq_len"] / 1000,
+                sub["alpha_star"],
+                color=col,
+                lw=1.8,
+                ls=ls,
+                label=lbl,
+            )
+
+        ax.axhspan(0.05, 0.95, color="#dce8f5", alpha=0.35, zorder=0)
+        ax.set_xlabel("seq_len (k tokens)", fontsize=9)
+        ax.set_ylabel("Optimal α* (EMB fraction)", fontsize=9)
+        ax.set_title("α* vs seq_len", fontsize=10)
+        ax.set_xlim(8, 20)
+        ax.set_ylim(-0.05, 1.08)
+        ax.legend(fontsize=7.5, loc="upper left")
+
+        ax2 = axes[1]
+        ax2.set_ylabel("Optimal latency (ms)", fontsize=9.5)
+        ax2_r = ax2.twinx()
+        ax2_r.set_ylabel("KV recompute cost (ms)", fontsize=8.5, color="#888")
+
+        for (nn, hrs), col, dash, lbl in zip(
+            cases, colors_cases, dashes_cases, labels_cases
+        ):
+            sub = df[(df["n_nodes"] == nn) & (df["hot_req_share"] == hrs)].sort_values(
+                "seq_len"
+            )
+            ls = (0, dash) if dash else "-"
+            ax2.plot(
+                sub["seq_len"] / 1000,
+                sub["lat_opt_ms"],
+                color=col,
+                lw=1.8,
+                ls=ls,
+            )
+
+        seq_vals = sorted(df["seq_len"].unique())
+        recomp = [self._kv_model.recompute_latency(s) for s in seq_vals]
+        ax2_r.plot(
+            [s / 1000 for s in seq_vals],
+            recomp,
+            color="#aaa",
+            lw=1.0,
+            ls=":",
+            label="KV recomp (ref)",
+        )
+        ax2_r.tick_params(labelsize=8, colors="#888")
+        ax2_r.set_ylim(0, 18)
+
+        ax2.set_xlabel("seq_len (k tokens)", fontsize=9)
+        ax2.set_title("Optimal latency vs seq_len", fontsize=10)
+        ax2.set_xlim(8, 20)
+
+        fig.suptitle(
+            "Figure 4 — Effect of seq_len on α* and latency", fontsize=10, y=1.02
+        )
+        fig.tight_layout()
+        fig.savefig(save_path, bbox_inches="tight")
+        plt.close(fig)
+        logger.info("  Saved: %s", save_path)
+
+    def plot_latency_curves(
+        self, runner: ExperimentRunner, save_path: str
+    ) -> None:
+        """Full alpha sweep for selected (n_nodes, hrs) pairs."""
+        cfg = self._sys
+        cases = self._exp.latency_curves_cases
+        colors = PALETTE_SEQ
+        labels = [f"n={nn}, hrs={hrs:.2f}" for nn, hrs in cases]
+
+        alphas = np.linspace(0, 1, 201)
+        fig, ax = plt.subplots(figsize=(7, 4.2))
+        ax.yaxis.grid(False)
+
+        for (nn, hrs), col, lbl in zip(cases, colors, labels):
+            nhpg = cfg.n_hot_total / (nn * cfg.num_gpus_per_node)
+            lats = [
+                runner.total_latency(a, nhpg, cfg.seq_hot_mean, hrs)["lat"]
+                for a in alphas
+            ]
+            ax.plot(alphas, lats, color=col, lw=1.8, label=lbl)
+            opt_i = int(np.argmin(lats))
+            ax.scatter(
+                alphas[opt_i],
+                lats[opt_i],
+                color=col,
+                s=40,
+                zorder=5,
+                edgecolors="white",
+                linewidths=1.2,
+            )
+
+        ax.set_xlabel("α (EMB cache fraction)", fontsize=9)
+        ax.set_ylabel("Total inference latency (ms)", fontsize=9)
+        ax.set_title("Figure 5 — Latency vs α (● = optimal α*)", fontsize=10, pad=6)
+        ax.legend(fontsize=8.5)
+        ax.set_xlim(0, 1)
+
+        fig.tight_layout()
+        fig.savefig(save_path, bbox_inches="tight")
+        plt.close(fig)
+        logger.info("  Saved: %s", save_path)
+
+
+# ---------------------------------------------------------------------------
+# Model factory (builds KVCacheModel, EmbeddingModel, LatencyModel from config)
+# ---------------------------------------------------------------------------
+def _build_models(config: SystemConfig):
+    """Build KV, Embedding, and Latency models from SystemConfig. Do not modify logic inside those classes."""
+    emb_lookup_bytes = (
+        config.emb_num_indices_per_req * config.emb_dim * config.emb_dtype_bytes
+    )
+    gpu_bandwidth = emb_lookup_bytes / config.lat_emb_hit_ms * 1000.0  # bytes/s
+
+    embedding_model = EmbeddingModel(
+        embedding_dim=config.emb_dim,
+        dtype_bytes=config.emb_dtype_bytes,
+        gpu_bandwidth=gpu_bandwidth,
+    )
+
+    lat_emb_full_miss = (
+        embedding_model.lookup_size(config.emb_num_indices_per_req)
+        / (config.pcie_bw_gibps * 1024**3)
+        * 1000.0
+    )
+
+    kv_model = KVCacheModel(
+        num_layers=config.kv_num_layers,
+        num_heads=config.kv_num_heads,
+        head_dim=config.kv_head_dim,
+        dtype_bytes=config.kv_dtype_bytes,
+    )
+
+    latency_model = LatencyModel(
+        kv_model,
+        embedding_model,
+        config.emb_num_indices_per_req,
+        lat_emb_full_miss,
+    )
+    return kv_model, embedding_model, latency_model
+
+
+# ---------------------------------------------------------------------------
+# Experiment entrypoint
+# ---------------------------------------------------------------------------
+def run_all_experiments(
+    results_dir: str = "results",
+    figures_dir: str = "figures",
+    system_config: SystemConfig | None = None,
+    experiment_config: ExperimentConfig | None = None,
+) -> dict:
+    """Generate all CSVs and figures. Entrypoint for reproducibility.
+
+    Returns:
+        Dict with keys: df_grid, df_nodes, df_hrs, df_seq (DataFrames).
+    """
+    os.makedirs(results_dir, exist_ok=True)
+    os.makedirs(figures_dir, exist_ok=True)
+
+    sys_cfg = system_config or SystemConfig()
+    exp_cfg = experiment_config or ExperimentConfig()
+
+    setup_matplotlib_style()
+
+    kv_model, embedding_model, latency_model = _build_models(sys_cfg)
+    partition_model = PartitionModel(sys_cfg, kv_model)
+    runner = ExperimentRunner(sys_cfg, partition_model, latency_model, kv_model)
+    plotter = Plotter(sys_cfg, exp_cfg, kv_model)
+
+    logger.info("Computing regime grid (n_nodes × hot_req_share)...")
+    df_grid = runner.generate_grid_regime(exp_cfg)
+    df_grid.to_csv(os.path.join(results_dir, "grid_regime.csv"), index=False)
+
+    logger.info("Computing alpha* vs n_nodes (per hot_req_share)...")
+    df_nodes = runner.generate_alpha_vs_nodes(exp_cfg)
+    df_nodes.to_csv(os.path.join(results_dir, "alpha_vs_nodes.csv"), index=False)
+
+    logger.info("Computing alpha* vs hot_req_share (per n_nodes)...")
+    df_hrs = runner.generate_alpha_vs_hrs(exp_cfg)
+    df_hrs.to_csv(os.path.join(results_dir, "alpha_vs_hrs.csv"), index=False)
+
+    logger.info("Computing seq_len effect...")
+    df_seq = runner.generate_seq_effect(exp_cfg)
+    df_seq.to_csv(os.path.join(results_dir, "seq_effect.csv"), index=False)
+    logger.info("CSVs saved to %s/", results_dir)
+
+    logger.info("Generating figures...")
+    plotter.plot_regime_map(df_grid, os.path.join(figures_dir, "fig1_regime_map.png"))
+    plotter.plot_alpha_vs_nodes(
+        df_nodes, os.path.join(figures_dir, "fig2_alpha_vs_nodes.png")
+    )
+    plotter.plot_alpha_vs_hrs(
+        df_hrs, os.path.join(figures_dir, "fig3_alpha_vs_hrs.png")
+    )
+    plotter.plot_seq_effect(
+        df_seq, os.path.join(figures_dir, "fig4_seqlen_effect.png")
+    )
+    plotter.plot_latency_curves(
+        runner, os.path.join(figures_dir, "fig5_latency_curves.png")
+    )
+
+    # Summary log (preserve original summary outputs)
+    emb_req_mb = embedding_model.lookup_size(
+        sys_cfg.emb_num_indices_per_req
+    ) / (1024**2)
+    from kv_cache_model import SEQ_REF
+
+    logger.info("Done. Summary:")
+    logger.info("  n_hot total:        %s", sys_cfg.n_hot_total)
+    logger.info(
+        "  KV/user (14k seq):  %.1f MB",
+        partition_model.kv_size_gb(sys_cfg.seq_hot_mean) * 1024,
+    )
+    logger.info(
+        "  EMB req size:       %.1f MB (embedding_model.lookup_size)", emb_req_mb
+    )
+    logger.info(
+        "  EMB hit lat:        %.2f ms",
+        embedding_model.lookup_latency(sys_cfg.emb_num_indices_per_req),
+    )
+    logger.info("  EMB hotspot/GPU:    %.1f GB", sys_cfg.hotspot_emb_per_gpu)
+    logger.info(
+        "  EMB full-miss lat:  %.2f ms",
+        latency_model.emb_full_miss_latency_ms,
+    )
+    logger.info(
+        "  KV model @ %s:  %.1f MB, hit %.2f ms, recomp %.2f ms",
+        SEQ_REF,
+        kv_model.size(SEQ_REF) / (1024**2),
+        kv_model.hit_latency(SEQ_REF),
+        kv_model.recompute_latency(SEQ_REF),
+    )
+
+    logger.info("Regime boundaries (seq_len=14k):")
+    logger.info("  %8s  %10s  %30s", "n_nodes", "n_hot/GPU", "split hrs range")
+    logger.info("  " + "-" * 52)
+    for nn in [1, 2, 4, 8, 16, 32]:
+        nhpg = sys_cfg.n_hot_total / (nn * sys_cfg.num_gpus_per_node)
+        sub = df_hrs[df_hrs["n_nodes"] == nn].sort_values("hot_req_share")
+        split_hrs = sub[sub["alpha_star"].between(0.05, 0.95)]["hot_req_share"].tolist()
+        rng = f"[{min(split_hrs):.2f}, {max(split_hrs):.2f}]" if split_hrs else "none"
+        logger.info("  %8s  %10.1f  %30s", nn, nhpg, rng)
+
+    return {"df_grid": df_grid, "df_nodes": df_nodes, "df_hrs": df_hrs, "df_seq": df_seq}
+
+
+if __name__ == "__main__":
+    run_all_experiments()
