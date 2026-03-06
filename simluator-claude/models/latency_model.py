@@ -21,8 +21,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from embedding_model import EmbeddingModel
-    from kv_cache_model import KVCacheModel
+    from .embedding_model import EmbeddingModel
+    from .kv_cache_model import KVCacheModel
 
 
 class LatencyModel:
@@ -64,17 +64,7 @@ class LatencyModel:
         emb_hit_rate: float,
         hot_req_share: float = 1.0,
     ) -> float:
-        """Compute end-to-end request latency (ms).
-
-        Args:
-            seq_len: Sequence length (tokens).
-            kv_hit_rate: Fraction of requests that hit KV cache (0–1).
-            emb_hit_rate: Fraction of requests that hit embedding cache (0–1).
-            hot_req_share: Fraction of requests from hot users; KV cost is weighted by this (default 1.0).
-
-        Returns:
-            Total latency in milliseconds.
-        """
+        """Compute end-to-end request latency (ms)."""
         components = self.request_latency_components(
             seq_len, kv_hit_rate, emb_hit_rate, hot_req_share
         )
@@ -87,17 +77,7 @@ class LatencyModel:
         emb_hit_rate: float,
         hot_req_share: float = 1.0,
     ) -> dict:
-        """Compute end-to-end latency and its components (for analysis/plotting).
-
-        Args:
-            seq_len: Sequence length (tokens).
-            kv_hit_rate: KV cache hit rate (0–1).
-            emb_hit_rate: Embedding cache hit rate (0–1).
-            hot_req_share: Hot-request share for KV weighting (default 1.0).
-
-        Returns:
-            Dict with keys: lat, lat_emb, lat_kv_weighted, emb_hit, kv_hit.
-        """
+        """Compute end-to-end latency and its components (for analysis/plotting)."""
         num_indices = int(seq_len) * self.n_emb_tables
 
         kv_hit = self.kv_model.hit_latency(seq_len)
@@ -110,12 +90,8 @@ class LatencyModel:
             * 1000.0
         )
 
-        kv_latency = (
-            kv_hit_rate * kv_hit + (1.0 - kv_hit_rate) * kv_recomp
-        )
-        emb_latency = (
-            emb_lookup_hit + (1.0 - emb_hit_rate) * emb_full_miss_ms
-        )
+        kv_latency = kv_hit_rate * kv_hit + (1.0 - kv_hit_rate) * kv_recomp
+        emb_latency = emb_lookup_hit + (1.0 - emb_hit_rate) * emb_full_miss_ms
 
         lat_kv_weighted = hot_req_share * kv_latency
         lat = emb_latency + lat_kv_weighted
@@ -127,3 +103,4 @@ class LatencyModel:
             "emb_hit": emb_hit_rate,
             "kv_hit": kv_hit_rate,
         }
+

@@ -1,85 +1,152 @@
 # KV–Embedding GPU 显存划分分析
 
-单节点与多节点下 ML20M 生产规模的 **KV cache** 与 **Embedding** 显存划分与延迟权衡分析（KV–Embedding GPU Memory Tradeoff）。
+在单节点与多节点场景下，分析 **KV cache** 与 **Embedding** 的 GPU 显存划分（\( \alpha \)）如何影响 **KV/Embedding 命中率**，并最终影响 **端到端推理延迟**。
+
+- **核心决策变量 \(\alpha\)**：可用于缓存的 GPU 可用显存（`gpu_total_gb - model_overhead_gb`）中，分给 **Embedding cache** 的比例（0–1）。剩余 \(1-\alpha\) 分给 **KV cache**。
+- **核心输出**：在给定 \(n\_nodes\)、`hot_req_share`、`seq_len` 等条件下的最优 \(\alpha^\*\)（最小化总延迟），以及对应的 regime（all-KV / split / all-EMB）。
 
 ---
 
-## 系统结构
-
-仿真器采用分层模型，数据流与模块关系如下：
+## 代码结构（与当前实现一致）
 
 ```
-Request
-   ↓
-EmbeddingModel          KVCacheModel
-   （表大小 / lookup）      （KV 大小 / 命中·重算延迟）
-   ↓                           ↓
-MemoryModel                    LatencyModel
-   （显存预算与 partition）       （端到端延迟组合：KV + EMB，依赖上述两模型）
-   ↓                           ↓
-Simulator（partition_analysis 脚本：sweep α、命中率、调 LatencyModel、画图）
+Request (seq_len, hot_req_share)
+        ↓
+  KVCacheModel         EmbeddingModel
+ (size/latency)      (bytes/latency)
+        ↓                  ↓
+     LatencyModel  (组合得到 E2E 延迟)
+        ↑
+   MemoryModel  (available_gb 与 α 划分)
+        ↑
+PartitionModel (把“显存划分”→“命中率”)
+        ↑
+partition_analysis.py (实验 runner：扫 α、求 α*、写 CSV)
+        ↓
+plotter.py (读 DataFrame 画图)
 ```
 
-- **α (alpha)**：可用于推理的显存中，分配给 **Embedding** 的比例（0–1），剩余分配给 **KV cache**。
-- 目标：在有限 GPU 显存下，分析 **KV 命中率** 与 **Embedding 命中率** 的权衡，以及其对端到端延迟的影响。
+---
+
+## 模块职责
+
+| 模块 | 文件 | 职责（简述） |
+|------|------|--------------|
+| **KVCacheModel** | `kv_cache_model.py` | KV cache **大小** 与 **hit/recompute 延迟**（随 `seq_len` 线性缩放）。 |
+| **EmbeddingModel** | `embedding_model.py` | Embedding lookup **读取字节数** 与 **HBM 带宽模型延迟**（`bytes / gpu_bandwidth`）。 |
+| **MemoryModel** | `memory_model.py` | GPU 显存预算与 `partition(α)`；以及容量工具函数（`kv_capacity`、`embedding_capacity`）。 |
+| **LatencyModel** | `latency_model.py` | 端到端延迟组合（KV hit/recompute + Embedding hit/miss），并用 `hot_req_share` 对 KV 成本加权。 |
+| **实验入口** | `partition_analysis.py` | 配置加载、命中率估计（`PartitionModel`）、扫 \(\alpha\) 求 \(\alpha^\*\)、产出 CSV，并调用 `plotter.py` 出图。 |
+| **绘图** | `plotter.py` | 所有 figure 生成；不直接依赖模型类，仅消费 DataFrame / runner。 |
 
 ---
 
-## 模块说明
+## 模型与公式（实现对应）
 
-| 模块 | 文件 | 职责 |
-|------|------|------|
-| **KVCacheModel** | `kv_cache_model.py` | 序列长度相关的 KV cache 大小与延迟（命中 / 重算）。 |
-| **EmbeddingModel** | `embedding_model.py` | Embedding 表大小、单次 lookup 字节数、基于带宽的 lookup 延迟。 |
-| **MemoryModel** | `memory_model.py` | GPU 显存预算与划分：总显存、模型开销、可用显存；`partition(α)` 得到 EMB/KV 分配；`kv_capacity`、`embedding_capacity` 估计容量。 |
-| **LatencyModel** | `latency_model.py` | 端到端请求延迟组合：依赖 KVCacheModel 与 EmbeddingModel，按 KV/EMB 命中率与 hot_req_share 计算总延迟；不包含具体公式，仅组合。 |
-| **分析脚本** | `partition_analysis.py` | 实验运行器：sweep α、命中率估计、通过 LatencyModel 算延迟、画图与 CSV；不含延迟公式。 |
+### 1) 显存预算与划分（`MemoryModel`）
 
-- **kv_cache_model.py**：仅提供 KV 大小与 KV 延迟公式（hit / recompute）。
-- **embedding_model.py**：仅提供表大小与 lookup 延迟。
-- **memory_model.py**：仅做显存预算与划分，可与 `KVCacheModel`、`EmbeddingModel` 组合使用。
-- **latency_model.py**：仅做端到端延迟组合，依赖 KV 与 Embedding 模型，与 partition 脚本解耦。
+- **可用显存（GB）**：`available_gb = gpu_total_gb - model_overhead_gb`
+- **划分**：
+  - `emb_alloc_gb = available_gb * alpha`
+  - `kv_alloc_gb  = available_gb * (1 - alpha)`
+
+> 说明：`config/hardware.yaml` 里虽然有 `avail_gb`，但当前实现以 `gpu_total_gb - model_overhead_gb` 为准（`MemoryModel.available_gb`）。
+
+### 2) KV 大小与 KV 延迟（`KVCacheModel`）
+
+- **KV 大小（bytes）**：
+  \[
+  \text{KV\_bytes} = L \cdot H \cdot \text{seq\_len} \cdot D \cdot 2 \cdot \text{dtype\_bytes}
+  \]
+  其中 \(L\)=layers、\(H\)=heads、\(D\)=head\_dim，系数 2 表示 K+V。
+- **KV hit / recompute 延迟（ms）**：以 `seq_ref=14000` 的参考点线性缩放（默认 hit=2ms、recompute=10ms@14k）。
+
+### 3) 命中率估计（`PartitionModel`）
+
+- **Embedding 命中率**（Zipf power-law 近似，热点覆盖 `top10_coverage`）：
+  - 先算每 GPU 需要覆盖的热点 embedding 容量：
+    - `hotspot_emb_per_gpu = total_embedding_gb * hotspot_fraction / num_gpus_per_node`
+  - 再按显存划分得到覆盖比例：
+    - `frac = min(1, emb_alloc_gb / hotspot_emb_per_gpu)`
+  - 命中率：
+    - `emb_hit = top10_coverage * min(1, frac ** zipf_exp)`
+
+- **KV 命中率**（把 KV cache 预算视作最多能容纳多少 hot user 的 KV）：
+  - 单个用户 KV 大小（GB）：`kv_sz_gb = kv_model.size(seq_len) / 1024**3`
+  - 每 GPU hot user 数：`n_hot_per_gpu = n_hot_total / (n_nodes * num_gpus_per_node)`
+  - 命中率近似：
+    - `kv_hit = clip( (kv_alloc_gb / kv_sz_gb) / n_hot_per_gpu, 0, 1 )`
+
+### 4) 端到端延迟组合（`LatencyModel`）
+
+- 每请求 embedding 索引行数：`num_indices = seq_len * n_emb_tables`
+- **KV 期望延迟（ms）**：
+  - `kv_lat = kv_hit * kv_hit_ms + (1-kv_hit) * kv_recompute_ms`
+- **Embedding 期望延迟（ms）**：
+  - hit：`emb_lookup_hit = EmbeddingModel.lookup_latency(num_indices)`（HBM 带宽模型）
+  - full miss：`emb_full_miss = lookup_bytes / (pcie_bw_gibps * 1024**3) * 1000`
+  - `emb_lat = emb_lookup_hit + (1-emb_hit) * emb_full_miss`
+- **总延迟（ms）**：
+  - `lat = emb_lat + hot_req_share * kv_lat`
+
+### 5) Embedding 带宽标定（`partition_analysis._build_models`）
+
+为了让 embedding hit 延迟与观测值对齐，代码会用 `lat_emb_hit_ms` 在参考 `seq_hot_mean` 处反推出 GPU HBM 带宽：
+
+- `ref_num_indices = n_emb_tables * seq_hot_mean`
+- `emb_lookup_bytes = ref_num_indices * emb_dim * emb_dtype_bytes`
+- `gpu_bandwidth_bytes_per_s = emb_lookup_bytes / lat_emb_hit_ms * 1000`
 
 ---
 
-## 用法
+## 配置（`simluator-claude/config/*.yaml`）
+
+默认读取 `config/` 目录下四个文件（也可以在代码层面通过 `config_path` 覆盖）：
+
+- **`hardware.yaml`**
+  - `num_gpus_per_node`, `gpu_total_gb`, `model_overhead_gb`, `pcie_bw_gibps`
+- **`dataset.yaml`**
+  - `total_embedding_gb`, `hotspot_fraction`, `top10_coverage`, `zipf_exp`
+  - `n_users_total`, `hot_user_pct`
+  - `n_emb_tables`, `emb_dim`, `emb_dtype_bytes`, `lat_emb_hit_ms`
+- **`model.yaml`**
+  - `kv_num_layers`, `kv_num_heads`, `kv_head_dim`, `kv_dtype_bytes`
+- **`experiment.yaml`**
+  - 扫描轴：`node_list`, `hrs_list`, `seq_range`
+  - 网格搜索：`alpha_steps`
+  - regime / split 可视化阈值：`regime_tol`, `split_alpha_lo`, `split_alpha_hi`, `boundary_node_label`
+
+---
+
+## 运行方式
 
 在 `simluator-claude/` 目录下执行：
 
 ```bash
+pip install -r requirements.txt
 python partition_analysis.py
 ```
-
-（需先安装依赖，见下方。）
 
 ---
 
 ## 输出
 
 - **图片**（`figures/`）：
-  - `fig1_regime_map.png` — 划分 regime 热力图（α* 随 n_nodes × hot_req_share）
-  - `fig2_alpha_vs_nodes.png` — α* 随节点数变化
-  - `fig3_alpha_vs_hrs.png` — α* 随 hot_req_share 变化
-  - `fig4_seqlen_effect.png` — 序列长度对 α* 与延迟的影响
-  - `fig5_latency_curves.png` — 典型配置下的延迟–α 曲线
+  - `fig1_regime_map.png`：\(\alpha^\*\) 在 \(n\_nodes \times hot\_req\_share\) 网格上的热力图/分区 regime
+  - `fig2_alpha_vs_nodes.png`：\(\alpha^\*\) 随节点数变化（多条 `hrs_lines` 曲线）
+  - `fig3_alpha_vs_hrs.png`：\(\alpha^\*\) 随 `hot_req_share` 变化（多条 `node_lines` 曲线）
+  - `fig4_seqlen_effect.png`：`seq_len` 对 \(\alpha^\*\) 与最优延迟的影响
+  - `fig5_latency_curves.png`：选定 case 下的 latency–\(\alpha\) 曲线（并标出最优点）
 
 - **数据**（`results/`）：
-  - `grid_regime.csv`
-  - `alpha_vs_nodes.csv`
-  - `alpha_vs_hrs.csv`
-  - `seq_effect.csv`
+  - `grid_regime.csv`、`alpha_vs_nodes.csv`、`alpha_vs_hrs.csv`、`seq_effect.csv`
 
 ---
 
-## 依赖
+## regime 定义（实现对应）
 
-```bash
-pip install numpy matplotlib pandas
-```
-
----
-
-## 代码入口
-
-- **实验与绘图**：**`partition_analysis.py`**（sweep、命中率、调 LatencyModel、出图与 CSV）。
-- **模型**：**`kv_cache_model.py`**、**`embedding_model.py`**、**`memory_model.py`**、**`latency_model.py`**。
+- `ExperimentRunner.regime(alpha)` 使用 `regime_tol`：
+  - `alpha <= tol` → `all-KV`
+  - `alpha >= 1 - tol` → `all-EMB`
+  - 否则 → `split`
+- `plotter.py` 的色带与标签使用 `split_alpha_lo/split_alpha_hi`（用于“图上的 split 区间”）。
