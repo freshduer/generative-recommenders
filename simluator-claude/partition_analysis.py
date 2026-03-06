@@ -13,6 +13,10 @@ those live in LatencyModel, KVCacheModel, and EmbeddingModel. Responsibilities:
 Usage:
     python partition_analysis.py
 
+Configuration:
+    Loads config/ directory (config/hardware.yaml, dataset.yaml, model.yaml, experiment.yaml).
+    Override via run_all_experiments(config_path="config") or a single config file path.
+
 Output:
     figures/fig1_regime_map.png
     figures/fig2_alpha_vs_nodes.png
@@ -22,18 +26,21 @@ Output:
     results/grid_regime.csv, results/alpha_vs_nodes.csv, results/alpha_vs_hrs.csv, results/seq_effect.csv
 
 Dependencies:
-    pip install numpy matplotlib pandas
+    pip install numpy matplotlib pandas pyyaml
 """
 
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 import matplotlib.colors as mcolors
 import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import yaml
 
 from embedding_model import EmbeddingModel
 from kv_cache_model import KVCacheModel
@@ -48,44 +55,151 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Default config: directory with hardware.yaml, dataset.yaml, model.yaml, experiment.yaml
+DEFAULT_CONFIG_DIR = Path(__file__).resolve().parent / "config"
+CONFIG_SECTIONS = ("hardware", "dataset", "model", "experiment")
+
+
+def _expand_range_spec(spec: dict[str, Any]) -> list[float]:
+    """Expand a range spec {start, stop, step, round?} into a list of values."""
+    start = spec["start"]
+    stop = spec["stop"]
+    step = spec["step"]
+    decimals = spec.get("round")
+    arr = np.arange(start, stop, step)
+    if decimals is not None:
+        arr = np.round(arr, decimals)
+    return arr.tolist()
+
+
+def load_config(path: str | Path | None = None) -> dict[str, Any]:
+    """Load YAML configuration.
+
+    - If path is None: load from DEFAULT_CONFIG_DIR (config/hardware.yaml, dataset.yaml, model.yaml, experiment.yaml).
+    - If path is a directory: load all section YAMLs from it and merge.
+    - If path is a file: load single YAML (backward compatible with one-file config).
+    """
+    p = Path(path) if path is not None else DEFAULT_CONFIG_DIR
+    if p.is_dir():
+        cfg: dict[str, Any] = {}
+        for section in CONFIG_SECTIONS:
+            f = p / f"{section}.yaml"
+            if f.is_file():
+                with open(f, encoding="utf-8") as fp:
+                    cfg[section] = yaml.safe_load(fp) or {}
+            else:
+                cfg[section] = {}
+        return cfg
+    if p.is_file():
+        with open(p, encoding="utf-8") as f:
+            return yaml.safe_load(f) or {}
+    raise FileNotFoundError(f"Config not found: {p} (expected directory or file)")
+
+
+def config_to_system_config(cfg: dict[str, Any]) -> "SystemConfig":
+    """Build SystemConfig from loaded YAML (top-level keys: hardware, dataset, model)."""
+    h = cfg.get("hardware", {})
+    d = cfg.get("dataset", {})
+    m = cfg.get("model", {})
+    return SystemConfig(
+        num_gpus_per_node=int(h.get("num_gpus_per_node", 8)),
+        gpu_total_gb=float(h.get("gpu_total_gb", 80.0)),
+        model_overhead_gb=float(h.get("model_overhead_gb", 20.0)),
+        avail_gb=float(h.get("avail_gb", 60.0)),
+        pcie_bw_gibps=float(h.get("pcie_bw_gibps", 32.0)),
+        total_embedding_gb=float(d.get("total_embedding_gb", 5000.0)),
+        hotspot_fraction=float(d.get("hotspot_fraction", 0.10)),
+        top10_coverage=float(d.get("top10_coverage", 0.8605)),
+        zipf_exp=float(d.get("zipf_exp", 0.6)),
+        n_users_total=int(d.get("n_users_total", 138493)),
+        hot_user_pct=float(d.get("hot_user_pct", 0.05)),
+        n_emb_tables=int(d.get("n_emb_tables", 8)),
+        emb_dim=int(d.get("emb_dim", 512)),
+        emb_dtype_bytes=int(d.get("emb_dtype_bytes", 2)),
+        lat_emb_hit_ms=float(d.get("lat_emb_hit_ms", 0.9)),
+        kv_num_layers=int(m.get("kv_num_layers", 6)),
+        kv_num_heads=int(m.get("kv_num_heads", 4)),
+        kv_head_dim=int(m.get("kv_head_dim", 64)),
+        kv_dtype_bytes=int(m.get("kv_dtype_bytes", 2)),
+    )
+
+
+def _to_list_or_expand(value: Any) -> list:
+    """If value is a dict with start/stop/step, expand to list; else return as list."""
+    if isinstance(value, dict) and "start" in value and "stop" in value and "step" in value:
+        return _expand_range_spec(value)
+    if isinstance(value, list):
+        return value
+    return list(value)
+
+
+def config_to_experiment_config(cfg: dict[str, Any]) -> "ExperimentConfig":
+    """Build ExperimentConfig from loaded YAML (top-level key: experiment)."""
+    e = cfg.get("experiment", {})
+    hrs_list = _to_list_or_expand(e.get("hrs_list", []))
+    seq_range = _to_list_or_expand(e.get("seq_range", []))
+    hrs_fine = _to_list_or_expand(e.get("hrs_fine", []))
+    node_list = e.get("node_list", [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64])
+    hrs_lines = e.get("hrs_lines", [0.10, 0.20, 0.30, 0.40, 0.50, 0.70])
+    node_lines = e.get("node_lines", [1, 2, 4, 8, 16])
+    seq_node_hrs_raw = e.get("seq_node_hrs", [[1, 0.20], [1, 0.40], [2, 0.20], [2, 0.40]])
+    latency_cases_raw = e.get("latency_curves_cases", [[1, 0.20], [1, 0.40], [2, 0.20], [8, 0.20]])
+    return ExperimentConfig(
+        node_list=list(node_list),
+        hrs_list=[float(x) for x in hrs_list],
+        seq_hot_low=int(e.get("seq_hot_low", 8000)),
+        seq_hot_high=int(e.get("seq_hot_high", 20000)),
+        seq_range=[int(x) for x in seq_range],
+        alpha_steps=int(e.get("alpha_steps", 200)),
+        hrs_lines=[float(x) for x in hrs_lines],
+        node_lines=[int(x) for x in node_lines],
+        hrs_fine=[float(x) for x in hrs_fine],
+        seq_node_hrs=[tuple(pair) for pair in seq_node_hrs_raw],
+        latency_curves_cases=[tuple(pair) for pair in latency_cases_raw],
+        summary_log_nodes=list(e.get("summary_log_nodes", [1, 2, 4, 8, 16, 32])),
+        regime_tol=float(e.get("regime_tol", 0.05)),
+        latency_curve_alpha_steps=int(e.get("latency_curve_alpha_steps", 201)),
+        split_alpha_lo=float(e.get("split_alpha_lo", 0.05)),
+        split_alpha_hi=float(e.get("split_alpha_hi", 0.95)),
+        boundary_node_label=int(e.get("boundary_node_label", 32)),
+    )
+
 
 # ---------------------------------------------------------------------------
-# SystemConfig — all system parameters
+# SystemConfig — all system parameters (populated from config.yaml)
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class SystemConfig:
     """All system and workload parameters. Immutable for reproducibility."""
 
     # Hardware
-    num_gpus_per_node: int = 8
-    gpu_total_gb: float = 80.0
-    model_overhead_gb: float = 20.0
-    avail_gb: float = 60.0
+    num_gpus_per_node: int
+    gpu_total_gb: float
+    model_overhead_gb: float
+    avail_gb: float
+    pcie_bw_gibps: float
 
     # Embedding table (production scale)
-    total_embedding_gb: float = 5000.0
-    hotspot_fraction: float = 0.10  # top-10% items
-    top10_coverage: float = 0.8605  # → 86.05% of accesses (ML20M Zipf α=2.48)
-    zipf_exp: float = 0.6  # power-law exponent for coverage curve
+    total_embedding_gb: float
+    hotspot_fraction: float
+    top10_coverage: float
+    zipf_exp: float
 
-    # EMB: one request = 14_000*8 indices, dim 512, fp16
-    emb_num_indices_per_req: int = 14_000 * 8
-    emb_dim: int = 512
-    emb_dtype_bytes: int = 2
-    lat_emb_hit_ms: float = 0.9  # target hit latency for bandwidth tuning
-    pcie_bw_gibps: float = 32.0  # GiB/s (1024³ bytes/s)
+    # EMB — n_emb_tables 张表，num_indices = seq_len * n_emb_tables (seq_len 由 trace 提供)
+    n_emb_tables: int
+    emb_dim: int
+    emb_dtype_bytes: int
+    lat_emb_hit_ms: float  # 参考 hit 延迟，用于校准 GPU 带宽 (参考 seq_len = exp.seq_hot_mean)
 
     # ML20M user stats
-    n_users_total: int = 138_493
-    hot_user_pct: float = 0.05  # 5% of users are hot
-    seq_hot_low: int = 8_000
-    seq_hot_high: int = 20_000
+    n_users_total: int
+    hot_user_pct: float
 
-    # KV cache — HSTU config (num_layers, num_heads, head_dim, dtype)
-    kv_num_layers: int = 6
-    kv_num_heads: int = 4
-    kv_head_dim: int = 64
-    kv_dtype_bytes: int = 2
+    # KV cache — HSTU config
+    kv_num_layers: int
+    kv_num_heads: int
+    kv_head_dim: int
+    kv_dtype_bytes: int
 
     @property
     def hotspot_emb_per_gpu(self) -> float:
@@ -95,44 +209,36 @@ class SystemConfig:
     def n_hot_total(self) -> int:
         return int(self.n_users_total * self.hot_user_pct)
 
-    @property
-    def seq_hot_mean(self) -> float:
-        return (self.seq_hot_low + self.seq_hot_high) / 2.0
-
 
 # ---------------------------------------------------------------------------
-# ExperimentConfig — sweep ranges and experiment axes
+# ExperimentConfig — sweep ranges and experiment axes (from config.yaml)
 # ---------------------------------------------------------------------------
 @dataclass
 class ExperimentConfig:
-    """Sweep ranges and experiment axes. Change here to alter experiments."""
+    """Sweep ranges and experiment axes. Populated from config.yaml."""
 
-    node_list: list = field(
-        default_factory=lambda: [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64]
-    )
-    hrs_list: list = field(
-        default_factory=lambda: np.round(np.arange(0.05, 0.85, 0.05), 3).tolist()
-    )
-    seq_range: list = field(
-        default_factory=lambda: np.arange(8_000, 20_001, 500).tolist()
-    )
-    alpha_steps: int = 200
+    node_list: list
+    hrs_list: list
+    # hot 用户序列长度范围；seq_hot_mean 作为各分析图的参考 seq_len
+    seq_hot_low: int
+    seq_hot_high: int
+    seq_range: list
+    alpha_steps: int
+    hrs_lines: list
+    node_lines: list
+    hrs_fine: list
+    seq_node_hrs: list  # list of (n_nodes, hot_req_share)
+    latency_curves_cases: list  # list of (n_nodes, hrs)
+    summary_log_nodes: list
+    regime_tol: float
+    latency_curve_alpha_steps: int
+    split_alpha_lo: float
+    split_alpha_hi: float
+    boundary_node_label: int
 
-    # For alpha vs n_nodes plot (selected hot_req_share lines)
-    hrs_lines: list = field(default_factory=lambda: [0.10, 0.20, 0.30, 0.40, 0.50, 0.70])
-    # For alpha vs hot_req_share plot (selected n_nodes)
-    node_lines: list = field(default_factory=lambda: [1, 2, 4, 8, 16])
-    hrs_fine: list = field(
-        default_factory=lambda: np.round(np.arange(0.01, 0.86, 0.01), 3).tolist()
-    )
-    # For seq_len effect (n_nodes, hot_req_share) pairs
-    seq_node_hrs: list = field(
-        default_factory=lambda: [(1, 0.20), (1, 0.40), (2, 0.20), (2, 0.40)]
-    )
-    # For latency curves figure (n_nodes, hrs) pairs
-    latency_curves_cases: list = field(
-        default_factory=lambda: [(1, 0.20), (1, 0.40), (2, 0.20), (8, 0.20)]
-    )
+    @property
+    def seq_hot_mean(self) -> float:
+        return (self.seq_hot_low + self.seq_hot_high) / 2.0
 
 
 # ---------------------------------------------------------------------------
@@ -180,16 +286,16 @@ class PartitionModel:
 class ExperimentRunner:
     """Runs partition sweep, hit-rate estimation, and dataset generation."""
 
-    REGIME_TOL = 0.05
-
     def __init__(
         self,
         config: SystemConfig,
+        experiment_config: ExperimentConfig,
         partition_model: PartitionModel,
         latency_model: LatencyModel,
         kv_model: KVCacheModel,
     ):
         self._config = config
+        self._exp_cfg = experiment_config
         self._partition = partition_model
         self._latency_model = latency_model
         self._kv_model = kv_model
@@ -226,7 +332,7 @@ class ExperimentRunner:
         n_steps: int | None = None,
     ) -> dict:
         """Find alpha* that minimises total latency by grid search."""
-        n_steps = n_steps if n_steps is not None else 200
+        n_steps = n_steps if n_steps is not None else self._exp_cfg.alpha_steps
         n_steps = max(1, n_steps)
         best = {"alpha": 0.0, "lat": 1e9}
         for i in range(n_steps + 1):
@@ -238,7 +344,7 @@ class ExperimentRunner:
 
     def regime(self, alpha: float, tol: float | None = None) -> str:
         """Classify alpha into trivial / split regime."""
-        t = tol if tol is not None else self.REGIME_TOL
+        t = tol if tol is not None else self._exp_cfg.regime_tol
         if alpha <= t:
             return "all-KV"
         if alpha >= 1.0 - t:
@@ -253,7 +359,7 @@ class ExperimentRunner:
             nhpg = cfg.n_hot_total / (nn * cfg.num_gpus_per_node)
             for hrs in exp_config.hrs_list:
                 r = self.optimal_alpha(
-                    nhpg, cfg.seq_hot_mean, hrs, n_steps=exp_config.alpha_steps
+                    nhpg, exp_config.seq_hot_mean, hrs, n_steps=exp_config.alpha_steps
                 )
                 rows.append({
                     "n_nodes": nn,
@@ -275,7 +381,7 @@ class ExperimentRunner:
             nhpg = cfg.n_hot_total / (nn * cfg.num_gpus_per_node)
             for hrs in exp_config.hrs_lines:
                 r = self.optimal_alpha(
-                    nhpg, cfg.seq_hot_mean, hrs, n_steps=exp_config.alpha_steps
+                    nhpg, exp_config.seq_hot_mean, hrs, n_steps=exp_config.alpha_steps
                 )
                 rows.append({
                     "n_nodes": nn,
@@ -294,7 +400,7 @@ class ExperimentRunner:
             nhpg = cfg.n_hot_total / (nn * cfg.num_gpus_per_node)
             for hrs in exp_config.hrs_fine:
                 r = self.optimal_alpha(
-                    nhpg, cfg.seq_hot_mean, hrs, n_steps=exp_config.alpha_steps
+                    nhpg, exp_config.seq_hot_mean, hrs, n_steps=exp_config.alpha_steps
                 )
                 rows.append({
                     "n_nodes": nn,
@@ -383,15 +489,16 @@ class Plotter:
         fig, ax = plt.subplots(figsize=(10, 4.2))
         ax.grid(False)
 
+        lo, hi = self._exp.split_alpha_lo, self._exp.split_alpha_hi
         cmap = mcolors.LinearSegmentedColormap.from_list(
             "regime",
             [
                 (0.0, "#5cad5c"),
-                (0.05, "#5cad5c"),
-                (0.08, "#5a9fd4"),
+                (lo, "#5cad5c"),
+                (lo + 0.03, "#5a9fd4"),
                 (0.50, "#2a6090"),
-                (0.90, "#2a6090"),
-                (0.95, "#F8CDAC"),
+                (hi - 0.05, "#2a6090"),
+                (hi, "#F8CDAC"),
                 (1.0, "#F8CDAC"),
             ],
         )
@@ -416,9 +523,9 @@ class Plotter:
                 a = alpha_matrix[i, j]
                 if np.isnan(a):
                     continue
-                if a <= 0.05:
+                if a <= self._exp.split_alpha_lo:
                     txt, col = "KV", "white"
-                elif a >= 0.95:
+                elif a >= self._exp.split_alpha_hi:
                     txt, col = "EMB", "#7a2500"
                 else:
                     txt, col = f"{a:.2f}", "white"
@@ -433,13 +540,14 @@ class Plotter:
                     fontfamily="DejaVu Sans Mono",
                 )
 
-        if 32 in nn_vals:
-            boundary_i = nn_vals.index(32) - 0.5
+        boundary_node = self._exp.boundary_node_label
+        if boundary_node in nn_vals:
+            boundary_i = nn_vals.index(boundary_node) - 0.5
             ax.axhline(boundary_i, color="#b34000", lw=1.2, ls="--", alpha=0.8)
             ax.text(
                 len(hrs_vals) - 0.3,
                 boundary_i - 0.15,
-                "n≥32: no split",
+                f"n≥{boundary_node}: no split",
                 color="#b34000",
                 fontsize=7.5,
                 ha="right",
@@ -466,10 +574,11 @@ class Plotter:
         cbar.set_label("α*  (EMB fraction)", fontsize=8.5)
         cbar.ax.tick_params(labelsize=8)
 
+        lo, hi = self._exp.split_alpha_lo, self._exp.split_alpha_hi
         handles = [
-            mpatches.Patch(facecolor="#5cad5c", edgecolor="#888", label="all-KV (α*≤0.05)"),
+            mpatches.Patch(facecolor="#5cad5c", edgecolor="#888", label=f"all-KV (α*≤{lo})"),
             mpatches.Patch(facecolor="#2a6090", edgecolor="#888", label="split"),
-            mpatches.Patch(facecolor="#F8CDAC", edgecolor="#888", label="all-EMB (α*≥0.95)"),
+            mpatches.Patch(facecolor="#F8CDAC", edgecolor="#888", label=f"all-EMB (α*≥{hi})"),
         ]
         ax.legend(handles=handles, loc="lower right", fontsize=8)
 
@@ -494,19 +603,20 @@ class Plotter:
                 label=f"hrs = {hrs}",
             )
 
-        ax.axvline(32, color="#b34000", lw=1.0, ls="--", alpha=0.7, label="n=32 (split vanishes)")
-        ax.axhspan(0.05, 0.95, color="#dce8f5", alpha=0.35, zorder=0)
+        bn = self._exp.boundary_node_label
+        ax.axvline(bn, color="#b34000", lw=1.0, ls="--", alpha=0.7, label=f"n={bn} (split vanishes)")
+        ax.axhspan(self._exp.split_alpha_lo, self._exp.split_alpha_hi, color="#dce8f5", alpha=0.35, zorder=0)
 
         ax.set_xscale("log")
-        ax.set_xticks([1, 2, 4, 8, 16, 32, 64])
+        ax.set_xticks(self._exp.node_list)
         ax.get_xaxis().set_major_formatter(plt.ScalarFormatter())
-        ax.set_xlim(0.8, 80)
+        ax.set_xlim(0.8, max(self._exp.node_list) * 1.1)
         ax.set_ylim(-0.05, 1.08)
         ax.set_xlabel("Number of nodes (log scale)", fontsize=9)
         ax.set_ylabel("Optimal α* (EMB fraction)", fontsize=9)
         ax.set_title("Figure 2 — α* vs n_nodes", fontsize=10, pad=6)
         ax.legend(fontsize=8, ncol=2, loc="center right")
-        ax.text(38, 0.52, "all-EMB\n(n≥32)", color="#b34000", fontsize=7.5, va="center")
+        ax.text(bn + 6, 0.52, f"all-EMB\n(n≥{bn})", color="#b34000", fontsize=7.5, va="center")
 
         fig.tight_layout()
         fig.savefig(save_path, bbox_inches="tight")
@@ -528,7 +638,7 @@ class Plotter:
                 label=f"n_nodes={nn}  ({nhpg:.0f}/GPU)",
             )
 
-        ax.axhspan(0.05, 0.95, color="#dce8f5", alpha=0.35, zorder=0)
+        ax.axhspan(self._exp.split_alpha_lo, self._exp.split_alpha_hi, color="#dce8f5", alpha=0.35, zorder=0)
         ax.axvline(0.25, color=PALETTE_NODE[0], lw=0.8, ls=":", alpha=0.6)
         ax.text(
             0.26,
@@ -579,11 +689,11 @@ class Plotter:
                 label=lbl,
             )
 
-        ax.axhspan(0.05, 0.95, color="#dce8f5", alpha=0.35, zorder=0)
+        ax.axhspan(self._exp.split_alpha_lo, self._exp.split_alpha_hi, color="#dce8f5", alpha=0.35, zorder=0)
         ax.set_xlabel("seq_len (k tokens)", fontsize=9)
         ax.set_ylabel("Optimal α* (EMB fraction)", fontsize=9)
         ax.set_title("α* vs seq_len", fontsize=10)
-        ax.set_xlim(8, 20)
+        ax.set_xlim(min(self._exp.seq_range) / 1000, max(self._exp.seq_range) / 1000)
         ax.set_ylim(-0.05, 1.08)
         ax.legend(fontsize=7.5, loc="upper left")
 
@@ -622,7 +732,7 @@ class Plotter:
 
         ax2.set_xlabel("seq_len (k tokens)", fontsize=9)
         ax2.set_title("Optimal latency vs seq_len", fontsize=10)
-        ax2.set_xlim(8, 20)
+        ax2.set_xlim(min(self._exp.seq_range) / 1000, max(self._exp.seq_range) / 1000)
 
         fig.suptitle(
             "Figure 4 — Effect of seq_len on α* and latency", fontsize=10, y=1.02
@@ -641,14 +751,14 @@ class Plotter:
         colors = PALETTE_SEQ
         labels = [f"n={nn}, hrs={hrs:.2f}" for nn, hrs in cases]
 
-        alphas = np.linspace(0, 1, 201)
+        alphas = np.linspace(0, 1, self._exp.latency_curve_alpha_steps)
         fig, ax = plt.subplots(figsize=(7, 4.2))
         ax.yaxis.grid(False)
 
         for (nn, hrs), col, lbl in zip(cases, colors, labels):
             nhpg = cfg.n_hot_total / (nn * cfg.num_gpus_per_node)
             lats = [
-                runner.total_latency(a, nhpg, cfg.seq_hot_mean, hrs)["lat"]
+                runner.total_latency(a, nhpg, self._exp.seq_hot_mean, hrs)["lat"]
                 for a in alphas
             ]
             ax.plot(alphas, lats, color=col, lw=1.8, label=lbl)
@@ -678,23 +788,21 @@ class Plotter:
 # ---------------------------------------------------------------------------
 # Model factory (builds KVCacheModel, EmbeddingModel, LatencyModel from config)
 # ---------------------------------------------------------------------------
-def _build_models(config: SystemConfig):
-    """Build KV, Embedding, and Latency models from SystemConfig. Do not modify logic inside those classes."""
-    emb_lookup_bytes = (
-        config.emb_num_indices_per_req * config.emb_dim * config.emb_dtype_bytes
-    )
+def _build_models(config: SystemConfig, exp_cfg: "ExperimentConfig"):
+    """Build KV, Embedding, and Latency models from SystemConfig + ExperimentConfig.
+
+    GPU bandwidth is calibrated from lat_emb_hit_ms at the reference seq_len
+    (exp_cfg.seq_hot_mean). The LatencyModel dynamically scales to any seq_len
+    via n_emb_tables * seq_len at call time.
+    """
+    ref_num_indices = config.n_emb_tables * exp_cfg.seq_hot_mean
+    emb_lookup_bytes = ref_num_indices * config.emb_dim * config.emb_dtype_bytes
     gpu_bandwidth = emb_lookup_bytes / config.lat_emb_hit_ms * 1000.0  # bytes/s
 
     embedding_model = EmbeddingModel(
         embedding_dim=config.emb_dim,
         dtype_bytes=config.emb_dtype_bytes,
         gpu_bandwidth=gpu_bandwidth,
-    )
-
-    lat_emb_full_miss = (
-        embedding_model.lookup_size(config.emb_num_indices_per_req)
-        / (config.pcie_bw_gibps * 1024**3)
-        * 1000.0
     )
 
     kv_model = KVCacheModel(
@@ -707,8 +815,8 @@ def _build_models(config: SystemConfig):
     latency_model = LatencyModel(
         kv_model,
         embedding_model,
-        config.emb_num_indices_per_req,
-        lat_emb_full_miss,
+        config.n_emb_tables,
+        config.pcie_bw_gibps,
     )
     return kv_model, embedding_model, latency_model
 
@@ -719,10 +827,14 @@ def _build_models(config: SystemConfig):
 def run_all_experiments(
     results_dir: str = "results",
     figures_dir: str = "figures",
+    config_path: str | Path | None = None,
     system_config: SystemConfig | None = None,
     experiment_config: ExperimentConfig | None = None,
 ) -> dict:
     """Generate all CSVs and figures. Entrypoint for reproducibility.
+
+    If system_config or experiment_config are None, they are built from
+    config.yaml (or config_path if provided).
 
     Returns:
         Dict with keys: df_grid, df_nodes, df_hrs, df_seq (DataFrames).
@@ -730,14 +842,25 @@ def run_all_experiments(
     os.makedirs(results_dir, exist_ok=True)
     os.makedirs(figures_dir, exist_ok=True)
 
-    sys_cfg = system_config or SystemConfig()
-    exp_cfg = experiment_config or ExperimentConfig()
+    if system_config is None or experiment_config is None:
+        cfg = load_config(config_path)
+        if system_config is None:
+            sys_cfg = config_to_system_config(cfg)
+        else:
+            sys_cfg = system_config
+        if experiment_config is None:
+            exp_cfg = config_to_experiment_config(cfg)
+        else:
+            exp_cfg = experiment_config
+    else:
+        sys_cfg = system_config
+        exp_cfg = experiment_config
 
     setup_matplotlib_style()
 
-    kv_model, embedding_model, latency_model = _build_models(sys_cfg)
+    kv_model, embedding_model, latency_model = _build_models(sys_cfg, exp_cfg)
     partition_model = PartitionModel(sys_cfg, kv_model)
-    runner = ExperimentRunner(sys_cfg, partition_model, latency_model, kv_model)
+    runner = ExperimentRunner(sys_cfg, exp_cfg, partition_model, latency_model, kv_model)
     plotter = Plotter(sys_cfg, exp_cfg, kv_model)
 
     logger.info("Computing regime grid (n_nodes × hot_req_share)...")
@@ -772,29 +895,35 @@ def run_all_experiments(
         runner, os.path.join(figures_dir, "fig5_latency_curves.png")
     )
 
-    # Summary log (preserve original summary outputs)
-    emb_req_mb = embedding_model.lookup_size(
-        sys_cfg.emb_num_indices_per_req
-    ) / (1024**2)
+    # Summary log — reference values at seq_hot_mean
+    ref_num_indices = sys_cfg.n_emb_tables * int(exp_cfg.seq_hot_mean)
+    emb_req_mb = embedding_model.lookup_size(ref_num_indices) / (1024**2)
+    ref_full_miss_ms = (
+        embedding_model.lookup_size(ref_num_indices)
+        / (sys_cfg.pcie_bw_gibps * 1024**3)
+        * 1000.0
+    )
     from kv_cache_model import SEQ_REF
 
     logger.info("Done. Summary:")
     logger.info("  n_hot total:        %s", sys_cfg.n_hot_total)
     logger.info(
-        "  KV/user (14k seq):  %.1f MB",
-        partition_model.kv_size_gb(sys_cfg.seq_hot_mean) * 1024,
+        "  KV/user (seq_hot_mean=%.0f):  %.1f MB",
+        exp_cfg.seq_hot_mean,
+        partition_model.kv_size_gb(exp_cfg.seq_hot_mean) * 1024,
     )
     logger.info(
-        "  EMB req size:       %.1f MB (embedding_model.lookup_size)", emb_req_mb
+        "  EMB req size (ref):  %.1f MB  (%d tables × seq_hot_mean %.0f)",
+        emb_req_mb, sys_cfg.n_emb_tables, exp_cfg.seq_hot_mean,
     )
     logger.info(
-        "  EMB hit lat:        %.2f ms",
-        embedding_model.lookup_latency(sys_cfg.emb_num_indices_per_req),
+        "  EMB hit lat (ref):   %.2f ms",
+        embedding_model.lookup_latency(ref_num_indices),
     )
     logger.info("  EMB hotspot/GPU:    %.1f GB", sys_cfg.hotspot_emb_per_gpu)
     logger.info(
-        "  EMB full-miss lat:  %.2f ms",
-        latency_model.emb_full_miss_latency_ms,
+        "  EMB full-miss lat (ref):  %.2f ms",
+        ref_full_miss_ms,
     )
     logger.info(
         "  KV model @ %s:  %.1f MB, hit %.2f ms, recomp %.2f ms",
@@ -807,10 +936,10 @@ def run_all_experiments(
     logger.info("Regime boundaries (seq_len=14k):")
     logger.info("  %8s  %10s  %30s", "n_nodes", "n_hot/GPU", "split hrs range")
     logger.info("  " + "-" * 52)
-    for nn in [1, 2, 4, 8, 16, 32]:
+    for nn in exp_cfg.summary_log_nodes:
         nhpg = sys_cfg.n_hot_total / (nn * sys_cfg.num_gpus_per_node)
         sub = df_hrs[df_hrs["n_nodes"] == nn].sort_values("hot_req_share")
-        split_hrs = sub[sub["alpha_star"].between(0.05, 0.95)]["hot_req_share"].tolist()
+        split_hrs = sub[sub["alpha_star"].between(exp_cfg.split_alpha_lo, exp_cfg.split_alpha_hi)]["hot_req_share"].tolist()
         rng = f"[{min(split_hrs):.2f}, {max(split_hrs):.2f}]" if split_hrs else "none"
         logger.info("  %8s  %10.1f  %30s", nn, nhpg, rng)
 

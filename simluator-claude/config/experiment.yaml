@@ -1,0 +1,60 @@
+# 实验扫描范围与绘图用轴
+node_list: [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64]
+
+# hrs_list: regime map 的 hot_req_share 网格
+hrs_list:
+  start: 0.05
+  stop: 0.85
+  step: 0.05
+  round: 3
+
+# hot 用户序列长度范围 (seq_hot_mean 作为各分析图的参考 seq_len)
+seq_hot_low: 8000
+seq_hot_high: 20000
+
+# seq_range: seq_len 效应扫描 (fig4)
+seq_range:
+  start: 8000
+  stop: 20001
+  step: 500
+
+alpha_steps: 200
+
+# alpha vs n_nodes 图：选定的 hot_req_share 曲线
+hrs_lines: [0.10, 0.20, 0.30, 0.40, 0.50, 0.70]
+# alpha vs hot_req_share 图：选定的 n_nodes
+node_lines: [1, 2, 4, 8, 16]
+
+# alpha vs hrs 细网格
+hrs_fine:
+  start: 0.01
+  stop: 0.86
+  step: 0.01
+  round: 3
+
+# seq_len 效应：(n_nodes, hot_req_share) 对
+seq_node_hrs:
+  - [1, 0.20]
+  - [1, 0.40]
+  - [2, 0.20]
+  - [2, 0.40]
+
+# 延迟曲线图：(n_nodes, hrs) 对
+latency_curves_cases:
+  - [1, 0.20]
+  - [1, 0.40]
+  - [2, 0.20]
+  - [8, 0.20]
+
+# 汇总日志：打印 regime 边界的 n_nodes
+summary_log_nodes: [1, 2, 4, 8, 16, 32]
+
+# regime 分类容差 (alpha ≤ tol → all-KV, alpha ≥ 1-tol → all-EMB)
+regime_tol: 0.05
+# 延迟曲线 alpha 扫描分辨率
+latency_curve_alpha_steps: 201
+# 图：split 区间 [split_alpha_lo, split_alpha_hi]
+split_alpha_lo: 0.05
+split_alpha_hi: 0.95
+# 图：“无 split”边界标签参考节点 (如 n≥32)
+boundary_node_label: 32

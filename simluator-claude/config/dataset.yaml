@@ -1,0 +1,14 @@
+# 数据集 / 生产规模 (ML20M 风格)
+total_embedding_gb: 5000.0
+hotspot_fraction: 0.10   # top-10% 物品
+top10_coverage: 0.8605   # → 86.05% 访问 (ML20M Zipf α=2.48)
+zipf_exp: 0.6            # 覆盖率曲线的 power-law 指数
+n_users_total: 138493
+hot_user_pct: 0.05       # 5% 用户为 hot
+
+# Embedding 表配置
+# n_emb_tables 张表，每张查询 seq_len 条；seq_len 由 trace 控制
+n_emb_tables: 8
+emb_dim: 512
+emb_dtype_bytes: 2
+lat_emb_hit_ms: 0.9    # 带宽调优用的目标 hit 延迟 (参考 seq_len = seq_hot_mean)

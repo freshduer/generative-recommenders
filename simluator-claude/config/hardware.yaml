@@ -1,0 +1,6 @@
+# GPU 与节点硬件参数
+num_gpus_per_node: 8
+gpu_total_gb: 80.0
+model_overhead_gb: 20.0
+avail_gb: 60.0
+pcie_bw_gibps: 32.0  # GiB/s (1024³ bytes/s)
