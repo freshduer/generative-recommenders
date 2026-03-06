@@ -122,16 +122,6 @@ class Plotter:
                     fontfamily="DejaVu Sans Mono",
                 )
 
-        boundary_node = self._exp.boundary_node_label
-        if boundary_node in nn_vals:
-            boundary_i = nn_vals.index(boundary_node) - 0.5
-            ax.axhline(boundary_i, color="#b34000", lw=1.2, ls="--", alpha=0.8)
-            ax.text(
-                len(hrs_vals) - 0.3, boundary_i - 0.15,
-                f"n≥{boundary_node}: no split",
-                color="#b34000", fontsize=7.5, ha="right",
-            )
-
         ax.set_xticks(range(len(hrs_vals)))
         ax.set_xticklabels(
             [f"{h:.2f}" for h in hrs_vals], fontsize=7.5, rotation=30, ha="right"
@@ -147,8 +137,13 @@ class Plotter:
         )
 
         cbar = fig.colorbar(im, ax=ax, fraction=0.025, pad=0.02)
-        cbar.set_label("α*  (EMB fraction)", fontsize=8.5)
+        cbar.set_label("α*  (EMB partition ratio)", fontsize=8.5)
         cbar.ax.tick_params(labelsize=8)
+        # emb / kv 标在条的上下方，不占刻度数字那一侧
+        cbar.ax.text(0.5, 1.02, "emb", transform=cbar.ax.transAxes,
+                     va="bottom", ha="center", fontsize=8)
+        cbar.ax.text(0.5, -0.02, "kv", transform=cbar.ax.transAxes,
+                     va="top", ha="center", fontsize=8)
 
         handles = [
             mpatches.Patch(facecolor="#5cad5c", edgecolor="#888", label=f"all-KV (α*≤{lo})"),

@@ -7,6 +7,36 @@
 
 ---
 
+## 计算流程概览（延迟与分片怎么算）
+
+整体顺序：**显存划分 → 分片（每 GPU 负责多少）→ 命中率 → 延迟组合**。
+
+1. **显存划分（单 GPU）**  
+   可用显存 `available_gb = gpu_total_gb - model_overhead_gb`，按 \(\alpha\) 分配：
+   - `emb_alloc_gb = available_gb * alpha`
+   - `kv_alloc_gb  = available_gb * (1 - alpha)`
+
+2. **分片（多节点时每 GPU 负责多少）**  
+   - **KV**：总 hot user 数 `n_hot_total = n_users_total * hot_user_pct`，在多节点上均匀分摊到每张 GPU：
+     - `n_hot_per_gpu = n_hot_total / (n_nodes * num_gpus_per_node)`
+     - 即每张 GPU 只负责缓存「自己那一份」hot user 的 KV；KV 预算 `kv_alloc_gb` 能容纳多少份，就决定了 KV 命中率。
+   - **Embedding**：热点 embedding 总量 = `total_embedding_gb * hotspot_fraction`（如 top-10% 物品）。每 GPU 需要覆盖的热点容量（用于和 `emb_alloc_gb` 比较）：
+     - `hotspot_emb_per_gpu = total_embedding_gb * hotspot_fraction / num_gpus_per_node`
+     - 这里按**每节点 GPU 数**均分，不乘 `n_nodes`（当前实现是单节点视角：每节点内各 GPU 平分热点子集）。
+
+3. **命中率**  
+   - **KV 命中率**：用 Zipf 近似——能缓存的 hot user 比例 `frac = min(1, (kv_alloc_gb / kv_sz_gb) / n_hot_per_gpu)`，则 `kv_hit = frac ** kv_zipf_exp`（实现里用 `kv_zipf_exp`，默认 0.6）。  
+   - **Embedding 命中率**：`frac = min(1, emb_alloc_gb / hotspot_emb_per_gpu)`，则 `emb_hit = top10_coverage * min(1, frac ** zipf_exp)`。
+
+4. **端到端延迟（ms）**  
+   - KV 期望延迟：`kv_lat = kv_hit * kv_hit_ms + (1 - kv_hit) * kv_recompute_ms`（其中 hit/recompute 随 `seq_len` 线性缩放）。  
+   - Embedding 期望延迟：hit 部分固定为 HBM 带宽模型得到的 lookup 延迟；miss 部分按比例加 PCIe 全量传输：`emb_lat = emb_lookup_hit + (1 - emb_hit) * emb_full_miss`。  
+   - 总延迟（按 hot 请求占比加权 KV）：`lat = emb_lat + hot_req_share * kv_lat`。
+
+因此：**分片** = 多节点下每 GPU 负责的 hot user 数 / 热点 embedding 容量；**延迟** = 由 \(\alpha\) 得到显存划分 → 得到命中率 → 再代入上述 KV/EMB 期望延迟公式得到端到端延迟。
+
+---
+
 ## 代码结构（与当前实现一致）
 
 ```
@@ -64,30 +94,34 @@ plotter.py (读 DataFrame 画图)
 ### 3) 命中率估计（`PartitionModel`）
 
 - **Embedding 命中率**（Zipf power-law 近似，热点覆盖 `top10_coverage`）：
-  - 先算每 GPU 需要覆盖的热点 embedding 容量：
-    - `hotspot_emb_per_gpu = total_embedding_gb * hotspot_fraction / num_gpus_per_node`
-  - 再按显存划分得到覆盖比例：
-    - `frac = min(1, emb_alloc_gb / hotspot_emb_per_gpu)`
-  - 命中率：
-    - `emb_hit = top10_coverage * min(1, frac ** zipf_exp)`
+  - 每 GPU 需要覆盖的热点 embedding 容量：`hotspot_emb_per_gpu = total_embedding_gb * hotspot_fraction / num_gpus_per_node`
+  - 显存能覆盖的比例：`frac = min(1, emb_alloc_gb / hotspot_emb_per_gpu)`
+  - 命中率：`emb_hit = top10_coverage * min(1, frac ** zipf_exp)`（并 clip 到 [0,1]）
 
-- **KV 命中率**（把 KV cache 预算视作最多能容纳多少 hot user 的 KV）：
-  - 单个用户 KV 大小（GB）：`kv_sz_gb = kv_model.size(seq_len) / 1024**3`
-  - 每 GPU hot user 数：`n_hot_per_gpu = n_hot_total / (n_nodes * num_gpus_per_node)`
-  - 命中率近似：
-    - `kv_hit = clip( (kv_alloc_gb / kv_sz_gb) / n_hot_per_gpu, 0, 1 )`
+- **KV 命中率**（Zipf 近似：缓存 top-frac 的 hot user 覆盖更多请求）：
+  - 单用户 KV 大小（GB）：`kv_sz_gb = kv_model.size(seq_len) / 1024**3`
+  - 每 GPU 负责的 hot user 数：`n_hot_per_gpu = n_hot_total / (n_nodes * num_gpus_per_node)`
+  - 能缓存的 hot user 比例：`frac = min(1, (kv_alloc_gb / kv_sz_gb) / n_hot_per_gpu)`
+  - 命中率：`kv_hit = frac ** kv_zipf_exp`（并 clip 到 [0,1]）。配置项 `kv_zipf_exp`（默认 0.6）控制边际收益曲线。
 
 ### 4) 端到端延迟组合（`LatencyModel`）
 
-- 每请求 embedding 索引行数：`num_indices = seq_len * n_emb_tables`
-- **KV 期望延迟（ms）**：
-  - `kv_lat = kv_hit * kv_hit_ms + (1-kv_hit) * kv_recompute_ms`
-- **Embedding 期望延迟（ms）**：
-  - hit：`emb_lookup_hit = EmbeddingModel.lookup_latency(num_indices)`（HBM 带宽模型）
-  - full miss：`emb_full_miss = lookup_bytes / (pcie_bw_gibps * 1024**3) * 1000`
-  - `emb_lat = emb_lookup_hit + (1-emb_hit) * emb_full_miss`
-- **总延迟（ms）**：
-  - `lat = emb_lat + hot_req_share * kv_lat`
+- 每请求 embedding 索引数：`num_indices = seq_len * n_emb_tables`；读取字节数 `lookup_bytes = num_indices * emb_dim * emb_dtype_bytes`。
+- **KV 期望延迟（ms）**：  
+  `kv_hit_ms`、`kv_recompute_ms` 由 `KVCacheModel` 按 `seq_len` 线性缩放（参考点 seq_ref=14000）。  
+  \[
+  \text{kv\_lat} = \text{kv\_hit} \cdot \text{kv\_hit\_ms} + (1 - \text{kv\_hit}) \cdot \text{kv\_recompute\_ms}
+  \]
+- **Embedding 期望延迟（ms）**：  
+  hit 时仅 GPU HBM 读取：`emb_lookup_hit = lookup_bytes / gpu_bandwidth * 1000`；  
+  full miss 时按 PCIe 带宽算传输：`emb_full_miss = lookup_bytes / (pcie_bw_gibps * 1024**3) * 1000`。  
+  \[
+  \text{emb\_lat} = \text{emb\_lookup\_hit} + (1 - \text{emb\_hit}) \cdot \text{emb\_full\_miss}
+  \]
+- **总延迟（ms）**：KV 部分按 hot 请求占比加权。  
+  \[
+  \text{lat} = \text{emb\_lat} + \text{hot\_req\_share} \cdot \text{kv\_lat}
+  \]
 
 ### 5) Embedding 带宽标定（`partition_analysis._build_models`）
 
@@ -106,7 +140,7 @@ plotter.py (读 DataFrame 画图)
 - **`hardware.yaml`**
   - `num_gpus_per_node`, `gpu_total_gb`, `model_overhead_gb`, `pcie_bw_gibps`
 - **`dataset.yaml`**
-  - `total_embedding_gb`, `hotspot_fraction`, `top10_coverage`, `zipf_exp`
+  - `total_embedding_gb`, `hotspot_fraction`, `top10_coverage`, `zipf_exp`（EMB 命中率 Zipf 指数）, `kv_zipf_exp`（KV 命中率 Zipf 指数）
   - `n_users_total`, `hot_user_pct`
   - `n_emb_tables`, `emb_dim`, `emb_dtype_bytes`, `lat_emb_hit_ms`
 - **`model.yaml`**

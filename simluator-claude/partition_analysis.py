@@ -102,6 +102,7 @@ def config_to_system_config(cfg: dict[str, Any]) -> "SystemConfig":
         emb_dim=int(d.get("emb_dim", 512)),
         emb_dtype_bytes=int(d.get("emb_dtype_bytes", 2)),
         lat_emb_hit_ms=float(d.get("lat_emb_hit_ms", 0.9)),
+        kv_zipf_exp=float(d.get("kv_zipf_exp", 0.6)),
         kv_num_layers=int(m.get("kv_num_layers", 6)),
         kv_num_heads=int(m.get("kv_num_heads", 4)),
         kv_head_dim=int(m.get("kv_head_dim", 64)),
@@ -154,6 +155,7 @@ class SystemConfig:
     emb_dim: int
     emb_dtype_bytes: int
     lat_emb_hit_ms: float
+    kv_zipf_exp: float
     kv_num_layers: int
     kv_num_heads: int
     kv_head_dim: int
@@ -229,14 +231,26 @@ class PartitionModel:
         return float(np.clip(hr, 0.0, 1.0))
 
     def kv_hit_rate(self, alpha: float, n_hot_per_gpu: float, seq_len: float) -> float:
-        """KV cache hit rate given partition alpha, hot-user count, seq_len."""
+        """KV cache hit rate given partition alpha, hot-user count, seq_len.
+
+        Uses Zipf power-law: caching the top-frac of hot users covers
+        disproportionately more requests (head users are much hotter).
+        This mirrors the EMB hit rate model and produces smooth marginal returns
+        instead of a hard linear-then-saturate curve.
+        """
         if n_hot_per_gpu <= 0:
             return 1.0
         kv_sz = self.kv_size_gb(seq_len)
         if kv_sz <= 0:
             return 1.0
         _, kv_alloc_gb = self._memory.partition(alpha)
-        hr = (kv_alloc_gb / kv_sz) / n_hot_per_gpu
+        
+        # fraction of hot users whose KV fits in budget
+        frac = min(1.0, (kv_alloc_gb / kv_sz) / n_hot_per_gpu)
+        
+        # Zipf CDF: caching top-frac users covers frac^kv_zipf_exp of hot requests
+        kv_zipf_exp = self._config.kv_zipf_exp
+        hr = frac ** kv_zipf_exp
         return float(np.clip(hr, 0.0, 1.0))
 
 
