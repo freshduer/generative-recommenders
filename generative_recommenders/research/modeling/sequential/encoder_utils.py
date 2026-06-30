@@ -87,6 +87,10 @@ def hstu_encoder(
     linear_activation: str = "silu",
     concat_ua: bool = False,
     enable_relative_attention_bias: bool = True,
+    item_independent_kv: bool = False,
+    kv_cache_mode: str = "none",
+    kv_cache_all_layers: bool = False,
+    rel_bias_scale: float = 1.0,
 ) -> SequentialEncoderWithLearnedSimilarityModule:
     return HSTU(
         embedding_module=embedding_module,
@@ -108,6 +112,10 @@ def hstu_encoder(
         concat_ua=concat_ua,
         enable_relative_attention_bias=enable_relative_attention_bias,
         verbose=verbose,
+        item_independent_kv=item_independent_kv,
+        kv_cache_mode=kv_cache_mode,
+        kv_cache_all_layers=kv_cache_all_layers,
+        rel_bias_scale=rel_bias_scale,
     )
 
 
@@ -122,6 +130,10 @@ def get_sequential_encoder(
     output_postproc_module: OutputPostprocessorModule,
     verbose: bool,
     activation_checkpoint: bool = False,
+    item_independent_kv: bool = False,
+    kv_cache_mode: str = "none",
+    kv_cache_all_layers: bool = False,
+    rel_bias_scale: float = 1.0,
 ) -> SequentialEncoderWithLearnedSimilarityModule:
     if module_type == "SASRec":
         model = sasrec_encoder(
@@ -144,6 +156,10 @@ def get_sequential_encoder(
             output_postproc_module=output_postproc_module,
             activation_checkpoint=activation_checkpoint,
             verbose=verbose,
+            item_independent_kv=item_independent_kv,
+            kv_cache_mode=kv_cache_mode,
+            kv_cache_all_layers=kv_cache_all_layers,
+            rel_bias_scale=rel_bias_scale,
         )
     else:
         raise ValueError(f"Unsupported module_type {module_type}")

@@ -63,7 +63,14 @@ def mp_train_fn(
 
 
 def _main(argv) -> None:  # pyre-ignore [2]
-    world_size = torch.cuda.device_count()
+    # Respect Slurm / launcher GPU count; avoid spawning DDP on all visible devices.
+    world_size = int(os.environ.get("NUM_GPUS", "1"))
+    visible = torch.cuda.device_count()
+    if visible > 0:
+        world_size = min(max(world_size, 1), visible)
+    else:
+        world_size = 1
+    logging.info(f"Using world_size={world_size} (visible_gpus={visible})")
 
     mp.set_start_method("forkserver")
     mp.spawn(

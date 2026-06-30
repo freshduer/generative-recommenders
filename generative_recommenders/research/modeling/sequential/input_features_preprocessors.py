@@ -46,27 +46,40 @@ class LearnablePositionalEmbeddingInputFeaturesPreprocessor(
         max_sequence_len: int,
         embedding_dim: int,
         dropout_rate: float,
+        item_independent_kv: bool = False,
+        kv_cache_mode: str = "none",
     ) -> None:
         super().__init__()
 
+        if kv_cache_mode == "none" and item_independent_kv:
+            kv_cache_mode = "itemkv"
         self._embedding_dim: int = embedding_dim
-        self._pos_emb: torch.nn.Embedding = torch.nn.Embedding(
-            max_sequence_len,
-            self._embedding_dim,
-        )
+        self._kv_cache_mode: str = kv_cache_mode
+        self._use_additive_pos: bool = kv_cache_mode != "rope"
+        if self._use_additive_pos:
+            self._pos_emb: torch.nn.Embedding = torch.nn.Embedding(
+                max_sequence_len,
+                self._embedding_dim,
+            )
+        else:
+            self._pos_emb = None
         self._dropout_rate: float = dropout_rate
         self._emb_dropout = torch.nn.Dropout(p=dropout_rate)
         self.reset_state()
 
     def debug_str(self) -> str:
-        return f"posi_d{self._dropout_rate}"
+        s = f"posi_d{self._dropout_rate}"
+        if self._kv_cache_mode != "none":
+            s += f"-{self._kv_cache_mode}"
+        return s
 
     def reset_state(self) -> None:
-        truncated_normal(
-            self._pos_emb.weight.data,
-            mean=0.0,
-            std=math.sqrt(1.0 / self._embedding_dim),
-        )
+        if self._pos_emb is not None:
+            truncated_normal(
+                self._pos_emb.weight.data,
+                mean=0.0,
+                std=math.sqrt(1.0 / self._embedding_dim),
+            )
 
     def forward(
         self,
@@ -76,15 +89,24 @@ class LearnablePositionalEmbeddingInputFeaturesPreprocessor(
         past_payloads: Dict[str, torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         B, N = past_ids.size()
-        D = past_embeddings.size(-1)
 
-        user_embeddings = past_embeddings * (self._embedding_dim**0.5) + self._pos_emb(
-            torch.arange(N, device=past_ids.device).unsqueeze(0).repeat(B, 1)
-        )
-        user_embeddings = self._emb_dropout(user_embeddings)
+        content_embeddings = past_embeddings * (self._embedding_dim**0.5)
+        if self._kv_cache_mode == "rope":
+            user_embeddings = self._emb_dropout(content_embeddings)
+        else:
+            assert self._pos_emb is not None
+            pos_emb = self._pos_emb(
+                torch.arange(N, device=past_ids.device).unsqueeze(0).repeat(B, 1)
+            )
+            user_embeddings = content_embeddings + pos_emb
+            user_embeddings = self._emb_dropout(user_embeddings)
 
         valid_mask = (past_ids != 0).unsqueeze(-1).float()  # [B, N, 1]
         user_embeddings *= valid_mask
+        content_embeddings = content_embeddings * valid_mask
+
+        if self._kv_cache_mode in ("itemkv", "rope", "delta_k", "strong_bias"):
+            return past_lengths, user_embeddings, valid_mask, content_embeddings
         return past_lengths, user_embeddings, valid_mask
 
 

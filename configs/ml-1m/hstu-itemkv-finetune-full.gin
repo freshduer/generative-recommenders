@@ -1,0 +1,45 @@
+# 在 itemkv ep100 上继续训练：embedding + transformer 全量更新
+
+train_fn.dataset_name = "ml-1m"
+train_fn.max_sequence_length = 200
+train_fn.local_batch_size = 128
+train_fn.main_module = "HSTU"
+train_fn.dropout_rate = 0.2
+train_fn.user_embedding_norm = "l2_norm"
+train_fn.num_epochs = 31
+train_fn.item_embedding_dim = 50
+train_fn.random_seed = 42
+train_fn.kv_cache_mode = "itemkv"
+train_fn.init_checkpoint_path = "ckpts/ml-1m-l200/HSTU-b2-h1-dqk50-dv50-lsilud0.2-ad0.0-itemkv_DotProduct_local-l2-eps1e-06_ssl-t0.05-n128-b128-lr0.001-wu0-wd0-2026-06-30_ep100"
+train_fn.train_item_embedding_only = False
+train_fn.finetune_run_mode = "full"
+train_fn.finetune_metrics_log_path = "results/emb_kv_finetune_ab/full_metrics.csv"
+train_fn.save_ckpt_every_n = 100000
+train_fn.save_ckpt_at_end = False
+train_fn.emb_kv_drift_log_dir = "results/emb_kv_finetune_ab/full"
+train_fn.emb_kv_drift_log_every_n_steps = 1
+train_fn.emb_kv_drift_num_sample_items = 64
+train_fn.emb_kv_drift_jacobian_items = 8
+train_fn.emb_kv_drift_burn_in_epochs = 3
+
+hstu_encoder.num_blocks = 2
+hstu_encoder.num_heads = 1
+hstu_encoder.dqk = 50
+hstu_encoder.dv = 50
+hstu_encoder.linear_dropout_rate = 0.2
+hstu_encoder.kv_cache_mode = "itemkv"
+
+train_fn.learning_rate = 3e-4
+train_fn.weight_decay = 0
+train_fn.num_warmup_steps = 0
+train_fn.interaction_module_type = "DotProduct"
+train_fn.top_k_method = "MIPSBruteForceTopK"
+train_fn.loss_module = "SampledSoftmaxLoss"
+train_fn.num_negatives = 128
+train_fn.sampling_strategy = "local"
+train_fn.temperature = 0.05
+train_fn.item_l2_norm = True
+train_fn.l2_norm_eps = 1e-6
+train_fn.enable_tf32 = True
+create_data_loader.prefetch_factor = 128
+create_data_loader.num_workers = 8
