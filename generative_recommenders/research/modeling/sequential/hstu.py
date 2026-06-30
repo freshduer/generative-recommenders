@@ -383,6 +383,7 @@ class SequentialTransductionUnitJagged(torch.nn.Module):
         x_content: Optional[torch.Tensor] = None,
         kv_cache_mode: str = "none",
         token_item_ids: Optional[torch.Tensor] = None,
+        recompute_mask: Optional[torch.Tensor] = None,
     ):
         """
         Args:
@@ -418,19 +419,31 @@ class SequentialTransductionUnitJagged(torch.nn.Module):
             x_content=x_content,
             kv_cache_mode=kv_cache_mode,
         )
+        k_fresh, v_fresh = k, v
         if (
             self._global_item_kv_table is not None
             and token_item_ids is not None
             and kv_cache_mode in content_kv_modes()
         ):
-            k, v = self._lookup_kv_from_table(
+            k_tbl, v_tbl = self._lookup_kv_from_table(
                 self._global_item_kv_table,
                 token_item_ids,
                 x_offsets,
                 kv_cache_mode,
             )
-            k = k.to(dtype=x.dtype)
-            v = v.to(dtype=x.dtype)
+            k_tbl = k_tbl.to(dtype=x.dtype)
+            v_tbl = v_tbl.to(dtype=x.dtype)
+            if recompute_mask is not None and recompute_mask.any():
+                _, v_full, _, k_full = self._compute_uvqk(
+                    x=x,
+                    x_content=None,
+                    kv_cache_mode="none",
+                )
+                m = recompute_mask.unsqueeze(-1)
+                k = torch.where(m, k_full, k_tbl)
+                v = torch.where(m, v_full, v_tbl)
+            else:
+                k, v = k_tbl, v_tbl
 
         if kv_cache_mode == "delta_k" and self._delta_k is not None:
             positions = jagged_token_positions(x_offsets)
@@ -585,6 +598,7 @@ class HSTUJagged(torch.nn.Module):
         kv_cache_mode: str = "none",
         kv_cache_all_layers: bool = False,
         token_item_ids: Optional[torch.Tensor] = None,
+        recompute_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, List[HSTUCacheState]]:
         """
         Args:
@@ -622,6 +636,7 @@ class HSTUJagged(torch.nn.Module):
                     x_content=x_content if use_content_kv else None,
                     kv_cache_mode=layer_mode,
                     token_item_ids=token_item_ids,
+                    recompute_mask=recompute_mask,
                 )
                 if return_cache_states:
                     cache_states.append(cache_states_i)
@@ -641,6 +656,7 @@ class HSTUJagged(torch.nn.Module):
         kv_cache_mode: str = "none",
         kv_cache_all_layers: bool = False,
         token_item_ids: Optional[torch.Tensor] = None,
+        recompute_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, List[HSTUCacheState]]:
         """
         Args:
@@ -660,6 +676,11 @@ class HSTUJagged(torch.nn.Module):
                     token_item_ids.unsqueeze(-1).to(torch.int64),
                     [x_offsets],
                 )[0].squeeze(-1)
+            if recompute_mask is not None and recompute_mask.dim() == 2:
+                recompute_mask = torch.ops.fbgemm.dense_to_jagged(
+                    recompute_mask.unsqueeze(-1).to(torch.float32),
+                    [x_offsets],
+                )[0].squeeze(-1).bool()
 
         jagged_x, cache_states = self.jagged_forward(
             x=x,
@@ -673,6 +694,7 @@ class HSTUJagged(torch.nn.Module):
             kv_cache_mode=kv_cache_mode,
             kv_cache_all_layers=kv_cache_all_layers,
             token_item_ids=token_item_ids,
+            recompute_mask=recompute_mask,
         )
         y = torch.ops.fbgemm.jagged_to_padded_dense(
             values=jagged_x,
@@ -865,6 +887,7 @@ class HSTU(SequentialEncoderWithLearnedSimilarityModule):
         delta_x_offsets: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         cache: Optional[List[HSTUCacheState]] = None,
         return_cache_states: bool = False,
+        recompute_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, List[HSTUCacheState]]:
         """
         [B, N] -> [B, N, D].
@@ -902,6 +925,7 @@ class HSTU(SequentialEncoderWithLearnedSimilarityModule):
             kv_cache_mode=self._kv_cache_mode,
             kv_cache_all_layers=self._kv_cache_all_layers,
             token_item_ids=token_item_ids,
+            recompute_mask=recompute_mask,
         )
         return self._output_postproc(user_embeddings), cached_states
 

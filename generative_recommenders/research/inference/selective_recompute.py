@@ -7,6 +7,11 @@ from __future__ import annotations
 from typing import Optional, Tuple
 
 import torch
+import torch.nn.functional as F
+
+from generative_recommenders.research.modeling.sequential.hstu import (
+    RelativeAttentionBiasModule,
+)
 
 
 def heavy_hitter_mask(
@@ -45,6 +50,32 @@ def heavy_hitter_mask(
     mask = torch.zeros(b, n, dtype=torch.bool, device=score.device)
     mask.scatter_(1, top_idx, True)
     return mask
+
+
+def layer_attn_importance(
+    padded_q: torch.Tensor,
+    padded_k: torch.Tensor,
+    invalid_attn_mask: torch.Tensor,
+    num_heads: int,
+    attention_dim: int,
+    rel_attn_bias: Optional[RelativeAttentionBiasModule],
+    all_timestamps: Optional[torch.Tensor],
+    rel_bias_scale: float = 1.0,
+) -> torch.Tensor:
+    """
+    Per-token incoming attention mass (B, N) from HSTU SiLU attention (RcLLM Eq.3 proxy).
+    """
+    b, n, _ = padded_q.shape
+    qk_attn = torch.einsum(
+        "bnhd,bmhd->bhnm",
+        padded_q.view(b, n, num_heads, attention_dim),
+        padded_k.view(b, n, num_heads, attention_dim),
+    )
+    if all_timestamps is not None and rel_attn_bias is not None:
+        qk_attn = qk_attn + rel_bias_scale * rel_attn_bias(all_timestamps).unsqueeze(1)
+    qk_attn = F.silu(qk_attn) / n
+    qk_attn = qk_attn * invalid_attn_mask.unsqueeze(0).unsqueeze(0)
+    return qk_attn.abs().sum(dim=(1, 2))
 
 
 def split_gather_recompute(

@@ -14,10 +14,18 @@ import torch
 import torch.nn.functional as F
 
 from generative_recommenders.research.inference.position_align import realign_rope_kv
-from generative_recommenders.research.modeling.sequential.hstu import HSTU
+from generative_recommenders.research.inference.selective_recompute import (
+    heavy_hitter_mask,
+    layer_attn_importance,
+)
+from generative_recommenders.research.modeling.sequential.hstu import HSTU, TIMESTAMPS_KEY
 from generative_recommenders.research.modeling.sequential.rope import (
     apply_rotary_emb,
     content_kv_modes,
+    jagged_token_positions,
+)
+from generative_recommenders.research.modeling.sequential.utils import (
+    get_current_embeddings,
 )
 from generative_recommenders.research.modeling.similarity_module import (
     SequentialEncoderWithLearnedSimilarityModule,
@@ -319,6 +327,97 @@ def table_k_consistency_report(
 
 
 @torch.inference_mode()
+def compute_layer0_attn_importance(
+    model: HSTU,
+    tables: List[Optional["GlobalItemKVTable"]],
+    past_lengths: torch.Tensor,
+    past_ids: torch.Tensor,
+    past_embeddings: torch.Tensor,
+    past_payloads: Dict[str, torch.Tensor],
+) -> torch.Tensor:
+    """Layer-0 incoming attention mass per token, shape (B, N)."""
+    model.eval()
+    past_lengths, user_embeddings, _valid_mask, *rest = model._input_features_preproc(
+        past_lengths=past_lengths,
+        past_ids=past_ids,
+        past_embeddings=past_embeddings,
+        past_payloads=past_payloads,
+    )
+    content = rest[0] if rest else None
+    float_dtype = user_embeddings.dtype
+    x_offsets = torch.ops.fbgemm.asynchronous_complete_cumsum(past_lengths)
+    invalid_attn_mask = 1.0 - model._attn_mask.to(float_dtype)
+    n = invalid_attn_mask.size(-1)
+
+    x = torch.ops.fbgemm.dense_to_jagged(user_embeddings, [x_offsets])[0]
+    x_content = (
+        torch.ops.fbgemm.dense_to_jagged(content, [x_offsets])[0]
+        if content is not None
+        else None
+    )
+    token_item_ids = torch.ops.fbgemm.dense_to_jagged(
+        past_ids.unsqueeze(-1).to(torch.int64),
+        [x_offsets],
+    )[0].squeeze(-1)
+
+    layer0 = model._hstu._attention_layers[0]
+    kv_mode = model._kv_cache_mode if model._kv_cache_mode in content_kv_modes() else "none"
+    prev_table = layer0._global_item_kv_table
+    layer0._global_item_kv_table = tables[0] if tables and tables[0] is not None else None
+
+    _u, _v, q, k = layer0._compute_uvqk(
+        x=x,
+        x_content=x_content if kv_mode in content_kv_modes() else None,
+        kv_cache_mode=kv_mode,
+    )
+    if (
+        layer0._global_item_kv_table is not None
+        and kv_mode in content_kv_modes()
+    ):
+        k, v = layer0._lookup_kv_from_table(
+            layer0._global_item_kv_table,
+            token_item_ids,
+            x_offsets,
+            kv_mode,
+        )
+        k = k.to(dtype=x.dtype)
+        v = v.to(dtype=x.dtype)
+    else:
+        del v
+
+    if kv_mode == "delta_k" and layer0._delta_k is not None:
+        positions = jagged_token_positions(x_offsets)
+        k = k + layer0._delta_k(positions)
+
+    if kv_mode == "rope":
+        positions = jagged_token_positions(x_offsets)
+        q = apply_rotary_emb(q, positions, layer0._num_heads, layer0._attention_dim)
+        k = apply_rotary_emb(k, positions, layer0._num_heads, layer0._attention_dim)
+
+    padded_q = torch.ops.fbgemm.jagged_to_padded_dense(
+        values=q, offsets=[x_offsets], max_lengths=[n], padding_value=0.0
+    )
+    padded_k = torch.ops.fbgemm.jagged_to_padded_dense(
+        values=k, offsets=[x_offsets], max_lengths=[n], padding_value=0.0
+    )
+    timestamps = (
+        past_payloads[TIMESTAMPS_KEY] if TIMESTAMPS_KEY in past_payloads else None
+    )
+    importance = layer_attn_importance(
+        padded_q,
+        padded_k,
+        invalid_attn_mask,
+        layer0._num_heads,
+        layer0._attention_dim,
+        layer0._rel_attn_bias,
+        timestamps,
+        layer0._rel_bias_scale,
+    )
+    layer0._global_item_kv_table = prev_table
+    return importance * (past_ids != 0).to(importance.dtype)
+
+
+@torch.inference_mode()
 def encode_with_global_item_kv(
     model: HSTU,
     table: Union[GlobalItemKVTable, List[Optional[GlobalItemKVTable]]],
@@ -327,18 +426,29 @@ def encode_with_global_item_kv(
     past_embeddings: torch.Tensor,
     past_payloads: Dict[str, torch.Tensor],
     verify_table: bool = True,
+    recompute_ratio: float = 0.0,
+    recompute_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     RcLLM-style encode: per-layer K/V served from global item tables (online assembly).
 
-    For itemkv, output matches ``model.encode()`` when tables are built from
-    the same weights. Optional ``verify_table`` checks Layer-0 K gather parity.
+    ``recompute_ratio`` in [0, 1]: fraction of tokens to recompute exactly (RcLLM §III-C).
+    At 1.0, tables are disabled and full encode is used.
     """
     model.eval()
     if isinstance(table, GlobalItemKVTable):
         tables: List[Optional[GlobalItemKVTable]] = [table]
     else:
         tables = table
+
+    if recompute_ratio >= 1.0:
+        model.set_global_item_kv_tables(None)
+        return model.encode(
+            past_lengths=past_lengths,
+            past_ids=past_ids,
+            past_embeddings=past_embeddings,
+            past_payloads=past_payloads,
+        )
 
     if (
         verify_table
@@ -365,14 +475,33 @@ def encode_with_global_item_kv(
         model.set_global_item_kv_table(tables[0])
     else:
         model.set_global_item_kv_tables(tables)
-    out = model.encode(
-        past_lengths=past_lengths,
-        past_ids=past_ids,
-        past_embeddings=past_embeddings,
-        past_payloads=past_payloads,
-    )
-    model.set_global_item_kv_tables(None)
-    return out
+
+    mask = recompute_mask
+    if mask is None and recompute_ratio > 0.0:
+        importance = compute_layer0_attn_importance(
+            model,
+            tables,
+            past_lengths,
+            past_ids,
+            past_embeddings,
+            past_payloads,
+        )
+        mask = heavy_hitter_mask(importance, recompute_ratio=recompute_ratio)
+
+    try:
+        encoded_seq, _ = model.generate_user_embeddings(
+            past_lengths=past_lengths,
+            past_ids=past_ids,
+            past_embeddings=past_embeddings,
+            past_payloads=past_payloads,
+            recompute_mask=mask,
+        )
+        return get_current_embeddings(
+            lengths=past_lengths,
+            encoded_embeddings=encoded_seq,
+        )
+    finally:
+        model.set_global_item_kv_tables(None)
 
 
 class RcLLMInferenceModule(SequentialEncoderWithLearnedSimilarityModule):
@@ -382,10 +511,12 @@ class RcLLMInferenceModule(SequentialEncoderWithLearnedSimilarityModule):
         self,
         model: HSTU,
         table: Union[GlobalItemKVTable, List[Optional[GlobalItemKVTable]]],
+        recompute_ratio: float = 0.0,
     ) -> None:
         super().__init__(ndp_module=model._ndp_module)
         self._model = model
         self._table = table
+        self._recompute_ratio = recompute_ratio
 
     def get_item_embeddings(self, item_ids: torch.Tensor) -> torch.Tensor:
         return self._model.get_item_embeddings(item_ids)
@@ -407,7 +538,9 @@ class RcLLMInferenceModule(SequentialEncoderWithLearnedSimilarityModule):
             past_embeddings,
             past_payloads,
             verify_table=False,
+            recompute_ratio=self._recompute_ratio,
         )
 
     def debug_str(self) -> str:
-        return self._model.debug_str() + "-rcllm_infer"
+        suffix = f"-rcllm_r{self._recompute_ratio:.2f}"
+        return self._model.debug_str() + suffix
