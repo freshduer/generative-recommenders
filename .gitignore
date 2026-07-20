@@ -156,3 +156,20 @@ dmypy.json
 
 # Cython debug symbols
 cython_debug/
+*.parquet
+*.png
+*.txt
+*.csv
+*.json
+*.yaml
+*.yml
+*.jsonl
+*.jsonl.gz
+*.jsonl.bz2
+*.jsonl.xz
+*.jsonl.lzma
+*.jsonl.zstd
+*.pt
+*.out
+*.err
+*.pdf
