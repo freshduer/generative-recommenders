@@ -173,3 +173,5 @@ cython_debug/
 *.out
 *.err
 *.pdf
+*.npy
+*.npz
