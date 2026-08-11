@@ -319,6 +319,7 @@ def eval_per_visit(
 
         def pack(u):
             n10g, n10b = ndcg_at_k(u.cpu(), u_new.cpu(), emb, k=10)
+            n100g, n100b = ndcg_at_k(u.cpu(), u_new.cpu(), emb, k=100)
             cat = F.normalize(emb[1:].float(), dim=-1)
             top_u = (F.normalize(u.float().cpu(), dim=-1) @ cat.T).topk(10, -1).indices
             top_o = (F.normalize(u_new.float().cpu(), dim=-1) @ cat.T).topk(10, -1).indices
@@ -336,6 +337,8 @@ def eval_per_visit(
                 "top10_overlap": ov,
                 "ndcg10_graded": n10g,
                 "ndcg10_binary": n10b,
+                "ndcg100_graded": n100g,
+                "ndcg100_binary": n100b,
             }
 
         stale = pack(u_old)
@@ -390,6 +393,54 @@ def plot_results(out_dir: str, rows: List[Dict[str, Any]], title: str) -> None:
 
     fig.tight_layout()
     fig.savefig(os.path.join(plot_dir, "H_sidecar_angle_ndcg_overlap.png"), dpi=150)
+    plt.close(fig)
+
+    # Motivation plot: monotonic-ish relationship between angle and NDCG.
+    # (Sorted by angle to visually highlight monotonicity.)
+    fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.2))
+    fig.subplots_adjust(wspace=0.28)
+
+    xs_angle_stale = np.array([r["stale"]["angle_deg"] for r in rows], dtype=np.float64)
+    xs_angle_corr = np.array([r["corrected"]["angle_deg"] for r in rows], dtype=np.float64)
+    ndcg10_stale = np.array([r["stale"]["ndcg10_graded"] for r in rows], dtype=np.float64)
+    ndcg10_corr = np.array([r["corrected"]["ndcg10_graded"] for r in rows], dtype=np.float64)
+
+    def _plot_sorted(ax, x: np.ndarray, y: np.ndarray, color: str, label: str) -> None:
+        order = np.argsort(x)
+        ax.plot(x[order], y[order], "-", color=color, lw=1.6, alpha=0.9, label=label)
+        ax.scatter(x[order], y[order], s=18, color=color, alpha=0.65)
+
+    # left: NDCG@10
+    ax = axes[0]
+    _plot_sorted(ax, xs_angle_stale, ndcg10_stale, "C0", "true_kv ndcg@10")
+    _plot_sorted(ax, xs_angle_corr, ndcg10_corr, "C1", "sidecar ndcg@10")
+    ax.set_title("NDCG@10 vs user angle (sorted by angle)")
+    ax.set_xlabel("angle to oracle (deg)")
+    ax.set_ylabel("NDCG@10 (graded)")
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=8, loc="lower right")
+
+    # right: NDCG@100 (if present)
+    ax = axes[1]
+    if "ndcg100_graded" in rows[0]["stale"] and "ndcg100_graded" in rows[0]["corrected"]:
+        ndcg100_stale = np.array(
+            [r["stale"]["ndcg100_graded"] for r in rows], dtype=np.float64
+        )
+        ndcg100_corr = np.array(
+            [r["corrected"]["ndcg100_graded"] for r in rows], dtype=np.float64
+        )
+        _plot_sorted(ax, xs_angle_stale, ndcg100_stale, "C0", "true_kv ndcg@100")
+        _plot_sorted(ax, xs_angle_corr, ndcg100_corr, "C1", "sidecar ndcg@100")
+        ax.set_title("NDCG@100 vs user angle (sorted by angle)")
+        ax.set_xlabel("angle to oracle (deg)")
+        ax.set_ylabel("NDCG@100 (graded)")
+        ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=8, loc="lower right")
+    else:
+        ax.set_axis_off()
+
+    fig.tight_layout()
+    fig.savefig(os.path.join(plot_dir, "H_angle_ndcg_monotonic.png"), dpi=160)
     plt.close(fig)
 
     last = rows[-1]
