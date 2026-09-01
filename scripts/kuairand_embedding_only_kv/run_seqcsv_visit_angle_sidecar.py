@@ -115,6 +115,16 @@ DATASETS: Dict[str, Dict[str, Any]] = {
         "max_seq_len": 1024,
         "recency_divisor": 3_600_000.0,
     },
+    "kuairec": {
+        "seq_csv": os.path.join(REPO_ROOT, "tmp/kuairec_hstu/sequences.csv"),
+        "setup_json": os.path.join(REPO_ROOT, "tmp/kuairec_hstu/setup_walk.json"),
+        "checkpoint": os.path.join(
+            REPO_ROOT,
+            "results/attention_qk_heatmap/kuairec_b5_fullseq/checkpoint_best.pt",
+        ),
+        "max_seq_len": 200,
+        "recency_divisor": 3_600_000.0,
+    },
 }
 
 

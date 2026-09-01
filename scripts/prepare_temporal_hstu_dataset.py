@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import importlib.util
 import json
 import os
@@ -36,6 +37,35 @@ set_seed = _train.set_seed
 train_epochs = _train.train_epochs
 
 
+def load_recflow_events(path: str) -> pd.DataFrame:
+    """RecFlow daily feathers: request_timestamp is already milliseconds."""
+    if os.path.isdir(path):
+        files = sorted(glob.glob(os.path.join(path, "*.feather")))
+    elif path.endswith(".feather"):
+        files = [path]
+    else:
+        files = sorted(glob.glob(path))
+    if not files:
+        raise FileNotFoundError(f"no RecFlow feathers under {path}")
+    frames: List[pd.DataFrame] = []
+    columns = ["user_id", "video_id", "request_timestamp", "effective_view"]
+    for feather_path in files:
+        chunk = pd.read_feather(feather_path, columns=columns)
+        chunk = chunk[chunk.effective_view == 1][
+            ["user_id", "video_id", "request_timestamp"]
+        ]
+        frames.append(chunk)
+        print(
+            f"recflow {os.path.basename(feather_path)} "
+            f"positives={len(chunk)}",
+            flush=True,
+        )
+    frame = pd.concat(frames, ignore_index=True)
+    return frame.rename(
+        columns={"video_id": "item_id", "request_timestamp": "time_ms"}
+    )[["user_id", "item_id", "time_ms"]]
+
+
 def load_events(dataset: str, path: str) -> pd.DataFrame:
     if dataset == "ml-1m":
         frame = pd.read_csv(
@@ -65,6 +95,12 @@ def load_events(dataset: str, path: str) -> pd.DataFrame:
         frame = frame[frame.watch_ratio >= 1.0].rename(
             columns={"video_id": "item_id"}
         )[["user_id", "item_id", "timestamp"]]
+    elif dataset == "recflow":
+        frame = load_recflow_events(path)
+        frame["_row_order"] = np.arange(len(frame), dtype=np.int64)
+        return frame.sort_values(["time_ms", "_row_order"], kind="stable").reset_index(
+            drop=True
+        )
     else:
         raise ValueError(dataset)
     frame["time_ms"] = (frame["timestamp"].astype("float64") * 1000).round().astype(
@@ -146,7 +182,7 @@ def main() -> None:
     parser.add_argument(
         "--dataset",
         required=True,
-        choices=["ml-1m", "ml-20m", "amazon-books", "kuairec"],
+        choices=["ml-1m", "ml-20m", "amazon-books", "kuairec", "recflow"],
     )
     parser.add_argument("--data-path", required=True)
     parser.add_argument("--output-dir", required=True)

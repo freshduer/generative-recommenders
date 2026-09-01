@@ -44,6 +44,12 @@ case "${DATASET}" in
     MAX_ITEMS=20000
     MIN_FREQ=1
     ;;
+  recflow)
+    DATA="/home/comp/cswjyu/data/RecFlow"
+    MAX_USERS=0
+    MAX_ITEMS=80000
+    MIN_FREQ=5
+    ;;
   *)
     echo "unknown DATASET=${DATASET}" >&2
     exit 2

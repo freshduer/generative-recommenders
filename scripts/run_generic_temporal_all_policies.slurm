@@ -24,7 +24,7 @@ case "${DATASET}" in
     MAX_WINDOWS=180
     ;;
   # Dense short-video traffic keeps 5-minute micro-windows.
-  kuairec)
+  kuairec|recflow)
     WINDOW_MINUTES=5
     MAX_WINDOWS=864
     ;;

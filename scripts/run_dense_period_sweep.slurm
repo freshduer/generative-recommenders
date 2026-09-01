@@ -5,7 +5,7 @@
 #SBATCH --gres=gpu:rtx4090:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=96G
-#SBATCH --time=12:00:00
+#SBATCH --time=24:00:00
 #SBATCH --output=logs/dense_period_%x_%j.out
 #SBATCH --error=logs/dense_period_%x_%j.err
 
@@ -14,12 +14,24 @@ cd /home/comp/cswjyu/orion-yuwenjun/generative-recommenders
 source /home/comp/cswjyu/anaconda3/etc/profile.d/conda.sh
 conda activate hstu_py310
 
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+GPU_ID="${CUDA_VISIBLE_DEVICES%%,*}"
+GPU_ID="${GPU_ID:-0}"
+echo "host=$(hostname) date=$(date) CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-} assigned_gpu=${GPU_ID}"
+nvidia-smi -i "${GPU_ID}" --query-gpu=index,name,memory.used,memory.total --format=csv || true
+USED_MIB=$(nvidia-smi -i "${GPU_ID}" --query-gpu=memory.used --format=csv,noheader,nounits | awk '{print int($1)}')
+if [[ "${USED_MIB}" -gt 512 ]]; then
+  echo "assigned GPU ${GPU_ID} already using ${USED_MIB} MiB; refusing to share" >&2
+  nvidia-smi -i "${GPU_ID}" >&2
+  exit 99
+fi
+
 : "${DATASET:?DATASET is required}"
 ROOT="results/dense_timescale_ablation/dense_period_sweep/${DATASET}"
 mkdir -p "${ROOT}" logs
 
 case "${DATASET}" in
-  kuairec)
+  kuairec|recflow)
     WINDOW_MINUTES=5
     MAX_WINDOWS=864
     # dense every K micro-windows: 5m,15m,30m,1h,2h,4h,6h,12h,24h
@@ -48,6 +60,10 @@ run_one() {
   local DENSE_WINDOWS="$3"
   local OUT="${ROOT}/${RUN_NAME}"
   mkdir -p "${OUT}"
+  if [[ -f "${OUT}/${POLICY}/summary.json" ]]; then
+    echo "=== skip ${DATASET} ${RUN_NAME} (already done) ==="
+    return 0
+  fi
   echo "=== ${DATASET} ${RUN_NAME} policy=${POLICY} dense_windows=${DENSE_WINDOWS} ==="
   python scripts/run_generic_temporal_update_ablation.py \
     --artifact "${ARTIFACT}" \
