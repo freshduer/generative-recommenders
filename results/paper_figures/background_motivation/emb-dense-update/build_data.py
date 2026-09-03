@@ -21,8 +21,8 @@ DATASETS: List[Dict[str, Any]] = [
         "policies": {
             "frozen": "freeze_all/freeze_all",
             "emb": "emb_never/emb_5m",
-            "d15": "dense_M015/emb_5m_dense_1h",
             "d60": "dense_M060/emb_5m_dense_1h",
+            "d240": "dense_M240/emb_5m_dense_1h",
         },
         "min_n": 40,
         "skip_h": 0.0,
@@ -36,8 +36,8 @@ DATASETS: List[Dict[str, Any]] = [
         "policies": {
             "frozen": "freeze_all/freeze_all",
             "emb": "emb_never/emb_micro",
-            "d15": "dense_K003/emb_micro_dense_macro",
             "d60": "dense_K012/emb_micro_dense_macro",
+            "d240": "dense_K048/emb_micro_dense_macro",
         },
         "min_n": 40,
         "skip_h": 0.0,
@@ -51,8 +51,8 @@ DATASETS: List[Dict[str, Any]] = [
         "policies": {
             "frozen": "freeze_all/freeze_all",
             "emb": "emb_never/emb_micro",
-            "d15": "dense_K003/emb_micro_dense_macro",
             "d60": "dense_K012/emb_micro_dense_macro",
+            "d240": "dense_K048/emb_micro_dense_macro",
         },
         "min_n": 40,
         "skip_h": 0.0,

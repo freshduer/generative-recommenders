@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plot trace-driven latency recovery after periodic dense updates."""
+"""Plot trace-driven latency recovery after hourly dense updates."""
 
 from __future__ import annotations
 
@@ -62,14 +62,14 @@ def style() -> None:
 
 def causal_smooth(
     values: np.ndarray,
-    time_min: np.ndarray,
-    publish_times: np.ndarray,
+    time_h: np.ndarray,
+    publish_h: np.ndarray,
     alpha: float = 0.42,
 ) -> np.ndarray:
     """Smooth within each cache epoch without leaking across dense updates."""
     smoothed = values.copy()
     reset_indices = {
-        int(np.searchsorted(time_min, update_min)) for update_min in publish_times
+        int(np.searchsorted(time_h, update_h)) for update_h in publish_h
     }
     for index in range(1, len(values)):
         if index in reset_indices:
@@ -79,30 +79,44 @@ def causal_smooth(
     return smoothed
 
 
+def recflow_panel(payload: dict) -> dict:
+    panels = payload.get("panels") or []
+    for panel in panels:
+        if panel.get("key") == "recflow":
+            return panel
+    if panels:
+        return panels[0]
+    return {
+        "timeline": payload["timeline"],
+        "timeline_no_update": payload["timeline_no_update"],
+    }
+
+
 def main() -> str:
     style()
     with open(os.path.join(HERE, "data.json")) as handle:
         payload = json.load(handle)
 
-    timeline = payload["timeline"]
-    reuse = payload["timeline_no_update"]
-    time_min = np.asarray(timeline["time_min"], dtype=np.float64)
+    panel = recflow_panel(payload)
+    timeline = panel["timeline"]
+    reuse = panel["timeline_no_update"]
+    time_h = np.asarray(timeline["time_min"], dtype=np.float64) / 60.0
     latency = np.asarray(timeline["mean_latency_ms"], dtype=np.float64)
     ci_low = np.asarray(timeline["latency_ci_low_ms"], dtype=np.float64)
     ci_high = np.asarray(timeline["latency_ci_high_ms"], dtype=np.float64)
     reuse_lat = np.asarray(reuse["mean_latency_ms"], dtype=np.float64)
     reuse_low = np.asarray(reuse["latency_ci_low_ms"], dtype=np.float64)
     reuse_high = np.asarray(reuse["latency_ci_high_ms"], dtype=np.float64)
-    publish = np.asarray(timeline["publish_times_min"], dtype=np.float64)
-    trend = causal_smooth(latency, time_min, publish)
-    reuse_trend = causal_smooth(reuse_lat, time_min, np.asarray([]))
+    publish_h = np.asarray(timeline["publish_times_min"], dtype=np.float64) / 60.0
+    trend = causal_smooth(latency, time_h, publish_h)
+    reuse_trend = causal_smooth(reuse_lat, time_h, np.asarray([]))
 
     fig, axis = plt.subplots(figsize=(FIG_W, FIG_H))
     axis.fill_between(
-        time_min, reuse_low, reuse_high, color=C_REUSE, alpha=0.10, linewidth=0, zorder=2
+        time_h, reuse_low, reuse_high, color=C_REUSE, alpha=0.10, linewidth=0, zorder=2
     )
     axis.plot(
-        time_min,
+        time_h,
         reuse_trend,
         color=C_REUSE,
         lw=2.1,
@@ -111,10 +125,10 @@ def main() -> str:
         zorder=4,
     )
     axis.fill_between(
-        time_min, ci_low, ci_high, color=C_DENSE, alpha=0.12, linewidth=0, zorder=3
+        time_h, ci_low, ci_high, color=C_DENSE, alpha=0.12, linewidth=0, zorder=3
     )
     axis.plot(
-        time_min,
+        time_h,
         trend,
         color=C_DENSE,
         lw=2.1,
@@ -124,10 +138,10 @@ def main() -> str:
     )
 
     ymax = 16.2
-    for update_min in publish:
-        axis.axvline(update_min, color=C_UPDATE, lw=1.45, ls=(0, (2.5, 2)), zorder=3)
+    for update_h in publish_h:
+        axis.axvline(update_h, color=C_UPDATE, lw=1.45, ls=(0, (2.5, 2)), zorder=3)
         axis.text(
-            update_min,
+            update_h,
             1.012,
             "Update",
             transform=axis.get_xaxis_transform(),
@@ -139,18 +153,30 @@ def main() -> str:
             zorder=6,
         )
 
-    axis.set_xlim(0.0, float(payload["window_min"]))
+    xmax = float(payload["window_min"]) / 60.0
+    axis.set_xlim(0.0, xmax)
     axis.set_ylim(0.0, ymax)
-    axis.set_xticks([0, 5, 20, 35, 50])
+    axis.set_xticks([0, 0.5, 1.5, 2.5, 3])
     axis.set_yticks([0, 5, 10, 15])
-    axis.set_xlabel("Time (minutes)")
+    axis.set_xlabel("Time (hours)")
     axis.set_ylabel("Latency (ms)", labelpad=1)
 
-    peak_i = int(np.searchsorted(time_min, publish[-1]))
+    peak_i = min(int(np.searchsorted(time_h, publish_h[-1])), len(time_h) - 1)
+    peak_xy = (float(time_h[peak_i]), float(trend[peak_i]))
+    axis.plot(
+        peak_xy[0],
+        peak_xy[1],
+        marker="o",
+        ms=13.5,
+        mfc="none",
+        mec="black",
+        mew=1.55,
+        zorder=8,
+    )
     axis.annotate(
         "All KV invalid",
-        xy=(time_min[peak_i], trend[peak_i]),
-        xytext=(30, 14.55),
+        xy=peak_xy,
+        xytext=(1.62, 11.15),
         fontsize=11,
         fontweight="bold",
         color="black",
@@ -160,8 +186,9 @@ def main() -> str:
             "arrowstyle": "-|>",
             "color": "black",
             "lw": 1.5,
-            "shrinkA": 3,
-            "shrinkB": 3,
+            "shrinkA": 2,
+            "shrinkB": 7,
+            "connectionstyle": "arc3,rad=0.08",
         },
         zorder=7,
     )

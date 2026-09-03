@@ -22,6 +22,7 @@ FIGURES = (
     "dense-period",
     "emb-kv-cost",
     "dense-kv-spike",
+    "dense-kv-mitigation",
     "kv-cost",
     "delta-quality",
     "recompute-k",

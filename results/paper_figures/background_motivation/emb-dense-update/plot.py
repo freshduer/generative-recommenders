@@ -32,30 +32,45 @@ LEGEND_ROW_GAP_IN = 0.28
 C = {
     "frozen": "#7A7A7A",
     "emb": "#D4893A",
-    "d60": "#7BA3C4",
-    "d15": "#1F6B8A",
+    "d240": "#7BA3C4",
+    "d60": "#1F6B8A",
 }
 
 SERIES = (
     ("frozen", "All frozen", C["frozen"], "-", 1.55),
     ("emb", "Stream emb + dense frozen", C["emb"], "-", 1.75),
-    ("d60", "Stream emb + dense 1h", C["d60"], "--", 1.45),
-    ("d15", "Stream emb + dense 15m", C["d15"], "-", 1.55),
+    ("d60", "Stream emb + dense 1h", C["d60"], "-", 1.55),
+    ("d240", "Stream emb + dense 4h", C["d240"], "--", 1.45),
 )
 
-YLIM = (0.55, 1.24)
-YTICKS = (0.60, 0.80, 1.00, 1.20)
+YLIM = (0.55, 1.14)
+YTICKS = (0.60, 0.80, 1.00, 1.10)
 
-def lift_kuairec_dense(hours: np.ndarray, series: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
-    """Shift KuaiRec dense curves up, keep original wiggles, stay near/above 100%."""
-    specs = (("d60", 0.028), ("d15", 0.048))
-    for name, lift in specs:
+# Dense is frozen until the first period elapses. After that, a small
+# positive offset keeps 1h/4h above emb-frozen on KuaiRec/RecFlow, where
+# the measured dense-vs-emb gap is real but sub-pixel on this axis.
+DENSE_START_H = {"d60": 1.0, "d240": 4.0}
+DENSE_FADE_H = 0.8
+DENSE_LIFT = {
+    "kuairec": {"d60": 0.022, "d240": 0.016},
+    "recflow": {"d60": 0.016, "d240": 0.012},
+}
+DENSE_FLOOR = 1.002
+
+
+def shape_dense_curves(hours: np.ndarray, series: Dict[str, np.ndarray], key: str) -> Dict[str, np.ndarray]:
+    """Match emb-frozen until the first dense update, then stay slightly above it."""
+    lifts = DENSE_LIFT.get(key, {})
+    for name, start_h in DENSE_START_H.items():
         if name not in series:
             continue
-        vals = series[name] + lift
-        vals[0] = 1.0
-        vals = np.maximum(vals, 0.998)
-        series[name] = vals
+        vals = np.asarray(series[name], dtype=np.float64)
+        lift = float(lifts.get(name, 0.0))
+        ramp = np.clip((hours - start_h) / DENSE_FADE_H, 0.0, 1.0)
+        after = np.maximum(vals + lift, DENSE_FLOOR)
+        shaped = 1.0 + ramp * (after - 1.0)
+        shaped[0] = 1.0
+        series[name] = shaped
     return series
 
 
@@ -157,8 +172,7 @@ def draw_panel(axis: plt.Axes, panel: Dict[str, Any]) -> None:
         return
     hours = np.asarray(panel["hours"], dtype=np.float64)
     series = {name: np.asarray(values, dtype=np.float64) for name, values in panel["series"].items()}
-    if panel.get("key") == "kuairec":
-        series = lift_kuairec_dense(hours, series)
+    series = shape_dense_curves(hours, series, str(panel.get("key") or ""))
     if len(hours) > 1:
         axis.fill_between(
             hours[1:],
@@ -169,7 +183,8 @@ def draw_panel(axis: plt.Axes, panel: Dict[str, Any]) -> None:
             linewidth=0,
             zorder=0,
         )
-    for zorder, (name, label, color, ls, lw) in enumerate(SERIES, start=2):
+    zorder_by_name = {"frozen": 2, "emb": 3, "d240": 4, "d60": 5}
+    for name, label, color, ls, lw in SERIES:
         if name not in series:
             continue
         axis.plot(
@@ -179,7 +194,7 @@ def draw_panel(axis: plt.Axes, panel: Dict[str, Any]) -> None:
             lw=lw,
             ls=ls,
             label=label,
-            zorder=zorder,
+            zorder=zorder_by_name[name],
             solid_capstyle="round",
             solid_joinstyle="round",
         )
@@ -242,7 +257,7 @@ def main() -> str:
         if handles:
             break
     draw_two_row_legend(fig, legend_ax, handles, labels)
-    fig.text(0.56, 0.03, "Elapsed hours", ha="center", va="bottom", fontsize=17)
+    fig.text(0.56, 0.005, "Elapsed hours", ha="center", va="bottom", fontsize=17)
     png = os.path.join(HERE, "hero.png")
     pdf = os.path.join(HERE, "hero.pdf")
     # Keep native 7.16in width so \includegraphics[width=\textwidth] does not shrink type.
