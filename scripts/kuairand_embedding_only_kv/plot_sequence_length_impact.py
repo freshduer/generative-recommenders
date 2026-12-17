@@ -34,6 +34,7 @@ import torch
 
 from modeling import encode_prefill_cache
 from run_kuairand_step_lowrank_monitor import build_hstu
+from sidecar_v2 import RecencyDeltaAttentionV2
 plt.rcParams.update(
     {
         "axes.titlepad": 4.0,

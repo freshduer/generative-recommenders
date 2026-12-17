@@ -14,7 +14,7 @@ import json
 import os
 import sys
 from collections import defaultdict
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
 
 PACKAGE_DIR = os.path.abspath(os.path.dirname(__file__))
 STALE_DIR = os.path.abspath(os.path.join(PACKAGE_DIR, "..", "kuairand_stale_kv"))
@@ -161,6 +161,7 @@ def walk_and_collect(
     log_embedding_updates: bool,
     recency_divisor: float = 3_600_000.0,
     isolated_users: bool = False,
+    visit_hook: Callable[..., Dict[str, Any]] | None = None,
 ) -> Tuple[
     List[Dict[str, Any]],
     List[Dict[str, torch.Tensor]],
@@ -203,6 +204,7 @@ def walk_and_collect(
             log_embedding_updates=log_embedding_updates,
             recency_divisor=recency_divisor,
             dense_before=dense_before,
+            visit_hook=visit_hook,
         )
         _log_visit1_angle(records)
         return records, samples, rank_payloads, sparse_log
@@ -241,6 +243,7 @@ def walk_and_collect(
             log_embedding_updates=log_embedding_updates,
             recency_divisor=recency_divisor,
             dense_before=dense_before,
+            visit_hook=visit_hook,
         )
         records.extend(rec)
         samples.extend(samp)
@@ -286,6 +289,7 @@ def _walk_group(
     log_embedding_updates: bool,
     recency_divisor: float,
     dense_before: str,
+    visit_hook: Callable[..., Dict[str, Any]] | None = None,
 ) -> Tuple[
     List[Dict[str, Any]],
     List[Dict[str, torch.Tensor]],
@@ -428,6 +432,18 @@ def _walk_group(
                     width,
                 )
             )
+        # Optional read-only probe of the pre-append state (default off).
+        hook_row: Dict[str, Any] | None = None
+        if visit_hook is not None and next_uid in rank_set:
+            hook_row = visit_hook(
+                model=model,
+                state=state,
+                embedding_table=embedding_table,
+                oracle=oracle,
+                item_id=int(item_id),
+                visit=visit,
+                timestamp=int(timestamp),
+            )
         prefix_diff = append_probe(
             model,
             state,
@@ -483,6 +499,8 @@ def _walk_group(
             record["stale_fidelity_ndcg50"] = catalog_metrics[f"fidelity_ndcg{ndcg_k}"]
         if sampled_metrics is not None:
             record.update(sampled_metrics)
+        if hook_row:
+            record.update(hook_row)
         records.append(record)
         if global_step % 200 == 0 or remaining == 0:
             extra = ""
