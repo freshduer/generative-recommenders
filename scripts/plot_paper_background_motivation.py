@@ -18,13 +18,27 @@ import sys
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 ROOT = os.path.join(REPO, "results", "paper_figures", "background_motivation")
 FIGURES = (
+    "hstu-structure",
+    "online-update",
     "emb-dense-update",
     "dense-period",
     "emb-kv-cost",
     "dense-kv-spike",
     "dense-kv-mitigation",
+    "dense-batch-cost",
+    "dense-motivation",
+    "dense-update-time",
+    "dense-qos-latency",
+    "dense-request-pressure",
+    "dense-slack-qps",
+    "dense-user-value",
+    "dense-slack-value",
+    "dense-tgs-schedule",
     "kv-cost",
     "delta-quality",
+    "delta-pos-mag",
+    "adapter-motivation",
+    "delta-fit",
     "recompute-k",
 )
 

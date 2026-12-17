@@ -24,9 +24,10 @@ FIG_H = 3.52
 LEGEND_FS = 16
 LEGEND_X = 0.04
 LEGEND_Y = 0.92
-LEGEND_HANDLE_W = 0.028
-LEGEND_TEXT_PAD = 0.007
-LEGEND_COL_GAP = 0.018
+LEGEND_HANDLE_W = 0.048
+LEGEND_HANDLE_LW = 3.4
+LEGEND_TEXT_PAD = 0.010
+LEGEND_COL_GAP = 0.022
 LEGEND_ROW_GAP_IN = 0.28
 
 C = {
@@ -93,8 +94,10 @@ def style() -> None:
             "axes.spines.left": True,
             "axes.grid": True,
             "axes.grid.axis": "y",
-            "grid.color": "#dde3ea",
-            "grid.linewidth": 0.45,
+            "grid.color": "#888888",
+            "grid.linestyle": "--",
+            "grid.linewidth": 0.9,
+            "grid.alpha": 0.6,
             "axes.axisbelow": True,
             "xtick.bottom": False,
             "ytick.left": False,
@@ -131,9 +134,10 @@ def draw_two_row_legend(fig: plt.Figure, legend_ax: plt.Axes, handles: List, lab
                 [y, y],
                 transform=fig.transFigure,
                 color=handle.get_color(),
-                lw=handle.get_linewidth() + 0.15,
+                lw=LEGEND_HANDLE_LW,
                 ls=handle.get_linestyle(),
-                solid_capstyle="round",
+                solid_capstyle="butt",
+                dash_capstyle="butt",
                 clip_on=False,
             )
         )
@@ -245,7 +249,7 @@ def main() -> str:
     fig.text(
         0.028,
         ybox.y0 + 0.5 * ybox.height,
-        "NDCG@10",
+        "Normalized NDCG@10",
         rotation=90,
         ha="center",
         va="center",
